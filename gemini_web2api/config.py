@@ -14,6 +14,7 @@ DEFAULT_CONFIG = {
     "default_model": "gemini-3.6-flash",
     "log_requests": True,
     "cookie_file": None,
+    "cookie_rotate_interval_sec": 3600,
     "proxy": None,
     "api_keys": [],
     "temporary_chats": False,
@@ -23,10 +24,28 @@ CONFIG = dict(DEFAULT_CONFIG)
 
 
 def load_config(path: str = None):
-    """Load config from JSON file."""
+    """Load config from JSON file and sync cookie file if present."""
     if path and os.path.exists(path):
+        config_dir = os.path.dirname(os.path.abspath(path))
         with open(path) as f:
             CONFIG.update(json.load(f))
+        if CONFIG.get("cookie_file") and not os.path.isabs(CONFIG["cookie_file"]):
+            CONFIG["cookie_file"] = os.path.join(config_dir, CONFIG["cookie_file"])
+    # Auto-load latest tokens from cookie_file if exists
+    cfile = CONFIG.get("cookie_file")
+    if cfile and os.path.exists(cfile):
+        try:
+            with open(cfile, "r", encoding="utf-8") as f:
+                cdata = json.load(f)
+            if isinstance(cdata, dict):
+                if cdata.get("xsrf_token"):
+                    CONFIG["xsrf_token"] = cdata["xsrf_token"]
+                if cdata.get("gemini_bl"):
+                    CONFIG["gemini_bl"] = cdata["gemini_bl"]
+                if cdata.get("auth_user") is not None:
+                    CONFIG["auth_user"] = cdata["auth_user"]
+        except Exception:
+            pass
     return CONFIG
 
 

@@ -8,15 +8,17 @@ from socketserver import ThreadingMixIn
 
 from .config import CONFIG
 from .models import MODELS, resolve_model
-from .gemini import generate, generate_stream, log
+from .gemini import generate, generate_stream, load_cookie, log, start_cookie_rotator, stop_cookie_rotator
 from .tools import messages_to_prompt, parse_tool_calls, google_contents_to_prompt, parse_google_function_calls
-from .multimodal import detect_image_mime, fetch_image_bytes, upload_image
+from .multimodal import detect_image_mime, fetch_image_bytes, upload_image, upload_images, optimize_image_for_upload
 from . import __version__
 
 
-def _usage(prompt: str, text: str) -> dict:
+def _usage(prompt: str, text: str, as_io: bool = False) -> dict:
     p = len(prompt) // 4
     c = len(text or "") // 4
+    if as_io:
+        return {"input_tokens": p, "output_tokens": c, "total_tokens": p + c}
     return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c}
 
 
@@ -34,10 +36,9 @@ def _upload_images(images: list) -> list:
             mime = mime or "image/png"
         if not data:
             raise RuntimeError("image fetch failed")
-        mime = detect_image_mime(data, mime or "image/png")
+        data, mime = optimize_image_for_upload(data)
         try:
-            ref = upload_image(data, "image.png", mime or "image/png")
-            file_refs.append(ref)
+            file_refs.append(upload_image(data, "image.png", mime or "image/png"))
         except Exception as e:
             raise RuntimeError(f"image upload failed: {e}") from e
     return file_refs if file_refs else None
@@ -49,13 +50,19 @@ class GeminiHandler(BaseHTTPRequestHandler):
         log(f"{client_ip} {fmt % args}")
 
     def send_json(self, data, status=200):
-        body = json.dumps(data, ensure_ascii=False).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+            self.close_connection = True
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
 
     def _start_sse(self):
         self.send_response(200)
@@ -120,51 +127,67 @@ class GeminiHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "*")
+        self.send_header("Connection", "close")
         self.end_headers()
+        self.wfile.flush()
+        self.close_connection = True
 
     def do_GET(self):
         try:
-            if self.path.startswith("/v1") and not self._authorized():
+            clean_path = self.path.split("?", 1)[0]
+            if clean_path == "/favicon.ico":
+                self.send_response(204)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.flush()
+                self.close_connection = True
+                return
+            if clean_path.startswith("/v1") and not self._authorized():
                 self.send_json({"error": {"message": "invalid api key"}}, 401)
                 return
-            if self.path == "/v1/models":
+            if clean_path in ("/v1", "/v1/"):
+                self.send_json({"status": "ok", "message": "Gemini Web2API v1 active", "endpoints": ["/v1/models", "/v1/chat/completions"]})
+            elif clean_path == "/v1/models":
                 self.send_json({"object": "list", "data": [
                     {"id": n, "object": "model", "created": 1700000000,
                      "owned_by": "google", "description": c["desc"]}
                     for n, c in MODELS.items()
                 ]})
-            elif self.path.startswith("/v1beta/models"):
+            elif clean_path.startswith("/v1beta/models"):
                 self.send_json({"models": [
                     {"name": f"models/{n}", "displayName": n, "description": c["desc"],
                      "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]}
                     for n, c in MODELS.items()
                 ]})
-            elif self.path == "/":
+            elif clean_path == "/":
                 self.send_json({"status": "ok", "version": __version__, "models": list(MODELS.keys())})
             else:
                 self.send_json({"error": "not found"}, 404)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
     def do_POST(self):
         try:
-            if self.path.startswith("/v1") and not self._authorized():
+            clean_path = self.path.split("?", 1)[0]
+            if clean_path.startswith("/v1") and not self._authorized():
                 self.send_json({"error": {"message": "invalid api key"}}, 401)
                 return
             body = self._read_request_body()
-            if self.path == "/v1/chat/completions":
+            if clean_path == "/v1/chat/completions":
                 self._handle_chat(body)
-            elif self.path == "/v1/responses":
+            elif clean_path == "/v1/responses":
                 self._handle_responses(body)
-            elif ":streamGenerateContent" in self.path:
+            elif ":streamGenerateContent" in clean_path:
                 self._handle_google_generate(body, stream=True)
-            elif ":generateContent" in self.path:
+            elif ":generateContent" in clean_path:
                 self._handle_google_generate(body, stream=False)
             else:
                 self.send_json({"error": "not found"}, 404)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
         except Exception as e:
+            if isinstance(e, (ConnectionAbortedError, BrokenPipeError, ConnectionResetError)):
+                return
             log(f"POST error: {e}")
             try:
                 self.send_json({"error": {"message": str(e)}}, 500)
@@ -257,8 +280,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 "id": cid, "object": "chat.completion", "created": int(time.time()),
                 "model": model_name,
                 "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
-                "usage": {"prompt_tokens": len(prompt)//4, "completion_tokens": len(text or "")//4,
-                          "total_tokens": (len(prompt)+len(text or ""))//4},
+                "usage": _usage(prompt, text),
             })
 
     # ─── /v1/responses (Codex CLI) ───────────────────────────────────────────
@@ -361,11 +383,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
                     f"event: {event_type}\ndata: {json.dumps(event)}\n\n".encode()
                 )
 
-            usage = {
-                "input_tokens": len(prompt) // 4,
-                "output_tokens": len(text or "") // 4,
-                "total_tokens": (len(prompt) + len(text or "")) // 4,
-            }
+            usage = _usage(prompt, text, as_io=True)
             base_response = {
                 "id": rid,
                 "object": "response",
@@ -483,7 +501,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
         else:
             self.send_json({"id": rid, "object": "response", "created_at": int(time.time()), "status": "completed",
                             "model": model_name, "output": output,
-                            "usage": {"input_tokens": len(prompt)//4, "output_tokens": len(text or "")//4, "total_tokens": (len(prompt)+len(text or ""))//4}})
+                            "usage": _usage(prompt, text, as_io=True)})
 
     # ─── /v1beta/models (Google Gemini CLI) ──────────────────────────────────
 
@@ -594,3 +612,24 @@ class GeminiHandler(BaseHTTPRequestHandler):
 class ThreadedServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+    def __init__(self, *args, **kwargs):
+        self.rotator = None
+        super().__init__(*args, **kwargs)
+
+    def server_activate(self):
+        super().server_activate()
+        cookie_str, _ = load_cookie()
+        if CONFIG.get("cookie_file") or cookie_str:
+            self.start_rotator()
+
+    def start_rotator(self, interval_sec: float = None):
+        if self.rotator is None:
+            self.rotator = start_cookie_rotator(interval_sec)
+
+    def server_close(self):
+        if self.rotator:
+            self.rotator.stop()
+            self.rotator = None
+        stop_cookie_rotator()
+        super().server_close()

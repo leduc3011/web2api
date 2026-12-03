@@ -4,33 +4,7 @@ import re
 import uuid
 import base64
 import binascii
-import io
 from urllib.parse import unquote_to_bytes
-
-MAX_IMAGE_B64_SIZE = 50000  # ~37KB raw image
-
-
-def _compress_b64_if_needed(b64: str) -> str:
-    """Compress image if base64 is too large for text embedding."""
-    if len(b64) <= MAX_IMAGE_B64_SIZE:
-        return b64
-    try:
-        from PIL import Image
-        img_data = base64.b64decode(b64)
-        img = Image.open(io.BytesIO(img_data))
-        # Resize to max 256px on longest side
-        max_dim = 256
-        ratio = min(max_dim / img.width, max_dim / img.height)
-        if ratio < 1:
-            img = img.resize((int(img.width * ratio), int(img.height * ratio)), Image.LANCZOS)
-        # Convert to JPEG with quality reduction
-        buf = io.BytesIO()
-        img.convert("RGB").save(buf, format="JPEG", quality=60)
-        compressed = base64.b64encode(buf.getvalue()).decode()
-        return compressed
-    except Exception:
-        # If PIL not available, truncate (model will get partial data)
-        return b64[:MAX_IMAGE_B64_SIZE]
 
 
 def _build_tool_choice_instruction(tool_choice, tool_defs: list) -> str:

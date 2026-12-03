@@ -8,8 +8,6 @@ const EXPORT_ORDER = [
   "SSID",
   "APISID",
   "SAPISID",
-  "LSID",
-  "OSID",
   "SIDCC",
   "AEC",
   "NID",
@@ -23,10 +21,7 @@ const EXPORT_ORDER = [
   "__Secure-3PSID",
   "__Secure-3PSIDTS",
   "__Secure-3PSIDCC",
-  "__Secure-3PSIDRTS",
-  "__Secure-OSID",
-  "__Host-1PLSID",
-  "__Host-3PLSID"
+  "__Secure-3PSIDRTS"
 ];
 
 const LOOKUP_URLS = [
@@ -70,10 +65,10 @@ function scoreCookie(cookie) {
   const domain = (cookie.domain || "").toLowerCase();
   let score = 0;
 
-  if (domain === ".google.com") score += 120;
-  else if (domain === "google.com") score += 110;
-  else if (domain === ".gemini.google.com") score += 100;
-  else if (domain === "gemini.google.com") score += 95;
+  if (domain === ".gemini.google.com") score += 130;
+  else if (domain === "gemini.google.com") score += 125;
+  else if (domain === ".google.com") score += 100;
+  else if (domain === "google.com") score += 90;
   else if (domain === ".accounts.google.com") score += 80;
   else if (domain === "accounts.google.com") score += 75;
   else if (domain.endsWith(".google.com")) score += 40;

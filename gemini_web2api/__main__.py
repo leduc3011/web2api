@@ -31,20 +31,26 @@ def main():
 
     port = CONFIG["port"]
     server = ThreadedServer((CONFIG["host"], port), GeminiHandler)
+    cookie_file = CONFIG.get("cookie_file")
     print(f"gemini-web2api v{__version__}")
-    print(f"  Listening: http://0.0.0.0:{port}")
-    print(f"  Base URL:  http://localhost:{port}/v1")
-    print(f"  Models:    {', '.join(MODELS.keys())}")
-    print(f"  Cookie:    {'yes' if CONFIG.get('cookie_file') else 'none (anonymous)'}")
-    print(f"  Proxy:     {CONFIG.get('proxy') or 'system env'}")
-    print(f"  Streaming: {'httpx (true streaming)' if HAS_HTTPX else 'urllib (buffered)'}")
-    print(f"  Temporary: {'yes' if CONFIG.get('temporary_chats', False) else 'no'}")
+    print(f"  Listening:   http://{CONFIG['host']}:{port}")
+    print(f"  Base URL:    http://localhost:{port}/v1")
+    print(f"  Models:      {', '.join(MODELS.keys())}")
+    print(f"  Cookie:      {'yes (' + cookie_file + ')' if cookie_file else 'none (anonymous)'}")
+    if cookie_file:
+        rot_interval = CONFIG.get("cookie_rotate_interval_sec")
+        rot_desc = f"{rot_interval}s" if rot_interval else "1-2h"
+        print(f"  Auto-rotate: active (interval: {rot_desc})")
+    print(f"  Proxy:       {CONFIG.get('proxy') or 'system env'}")
+    print(f"  Streaming:   {'httpx (true streaming)' if HAS_HTTPX else 'urllib (buffered)'}")
+    print(f"  Temporary:   {'yes' if CONFIG.get('temporary_chats', False) else 'no'}")
     print()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nStopped.")
         server.shutdown()
+        server.server_close()
 
 
 if __name__ == "__main__":

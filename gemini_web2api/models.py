@@ -14,7 +14,7 @@ MODELS = {
     },
     "gemini-3.5-flash": {
         "mode": 1, "think": 4,
-        "desc": "Alias for gemini-3.6-flash (backend upgraded)",
+        "desc": "Alias for gemini-3.6-flash",
     },
     "gemini-3.5-flash-thinking": {
         "mode": 2, "think": 0,
