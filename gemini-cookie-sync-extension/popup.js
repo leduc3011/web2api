@@ -8,6 +8,7 @@ const EXPORT_ORDER = [
   "SSID",
   "APISID",
   "SAPISID",
+  "OSID",
   "SIDCC",
   "AEC",
   "NID",
@@ -21,8 +22,11 @@ const EXPORT_ORDER = [
   "__Secure-3PSID",
   "__Secure-3PSIDTS",
   "__Secure-3PSIDCC",
-  "__Secure-3PSIDRTS"
+  "__Secure-3PSIDRTS",
+  "__Secure-OSID"
 ];
+
+const GEMINI_ONLY_COOKIES = new Set(["OSID", "__Secure-OSID"]);
 
 const LOOKUP_URLS = [
   "https://gemini.google.com/app",
@@ -89,6 +93,7 @@ async function readGoogleCookies() {
   for (const store of stores) {
     const queries = [
       chrome.cookies.getAll({ storeId: store.id }),
+      chrome.cookies.getAll({ storeId: store.id, partitionKey: {} }),
       ...LOOKUP_URLS.map((url) => chrome.cookies.getAll({ storeId: store.id, url }))
     ];
 
@@ -111,7 +116,13 @@ function selectBestCookies(cookies) {
 
   for (const name of EXPORT_ORDER) {
     const candidates = cookies
-      .filter((cookie) => cookie.name === name && cookie.value)
+      .filter((cookie) => {
+        if (cookie.name !== name || !cookie.value) return false;
+        if (GEMINI_ONLY_COOKIES.has(name)) {
+          return normalizeDomain(cookie.domain) === "gemini.google.com";
+        }
+        return true;
+      })
       .sort((a, b) => scoreCookie(b) - scoreCookie(a));
 
     if (candidates.length > 0) selected.set(name, candidates[0]);

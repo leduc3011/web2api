@@ -7,6 +7,7 @@ __version__ = "1.1.0"
 from .config import CONFIG, DEFAULT_CONFIG, load_config, find_config
 from .models import MODELS, resolve_model
 from .gemini import (
+    GeminiThrottleError,
     generate,
     generate_stream,
     load_cookie,
@@ -32,6 +33,7 @@ __all__ = [
     "find_config",
     "MODELS",
     "resolve_model",
+    "GeminiThrottleError",
     "generate",
     "generate_stream",
     "load_cookie",

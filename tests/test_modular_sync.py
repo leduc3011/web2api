@@ -7,7 +7,7 @@ from unittest import mock
 from urllib.parse import parse_qs
 
 from gemini_web2api.config import CONFIG, DEFAULT_CONFIG
-from gemini_web2api.gemini import _build_payload
+from gemini_web2api.gemini import GeminiThrottleError, _build_payload
 from gemini_web2api.server import GeminiHandler, ThreadedServer
 from gemini_web2api.tools import google_contents_to_prompt, messages_to_prompt
 
@@ -454,6 +454,22 @@ class StreamingEndpointTests(unittest.TestCase):
         self.assertEqual(events[3][1]["delta"], '{"city":"Shanghai"}')
         self.assertEqual(events[4][1]["arguments"], '{"city":"Shanghai"}')
         self.assertEqual(events[-1][1]["response"]["output"][0]["name"], "get_weather")
+
+    @mock.patch(
+        "gemini_web2api.server.generate",
+        side_effect=GeminiThrottleError("Gemini upstream rejected request: BardErrorInfo [1095]"),
+    )
+    def test_chat_returns_429_on_gemini_throttle(self, _generate):
+        status, _, body = self.post_json(
+            "/v1/chat/completions",
+            {
+                "model": "gemini-flash",
+                "messages": [{"role": "user", "content": "hello"}],
+            },
+        )
+
+        self.assertEqual(status, 429)
+        self.assertIn("BardErrorInfo [1095]", json.loads(body)["error"]["message"])
 
     def test_invalid_content_length_returns_400(self):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
