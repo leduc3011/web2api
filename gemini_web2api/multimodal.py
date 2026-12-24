@@ -21,6 +21,7 @@ from .gemini import (
     DEFAULT_PCTX,
     DEFAULT_PUSH_ID,
     USER_AGENT,
+    _resolve_cookie_path,
     fetch_gemini_page_tokens,
     load_cookie,
     log,
@@ -79,7 +80,7 @@ def _cached_page_tokens() -> dict:
             return dict(_page_tokens_cache["tokens"])
 
     # 2. Check disk cookie_file if present
-    cookie_file = CONFIG.get("cookie_file")
+    cookie_file = _resolve_cookie_path()
     if cookie_file and os.path.exists(cookie_file):
         try:
             with open(cookie_file, "r", encoding="utf-8") as f:

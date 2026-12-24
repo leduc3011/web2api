@@ -48,13 +48,13 @@ Server starts at `http://localhost:8081/v1`.
 curl http://localhost:8081/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer sk-your-key" \
-  -d '{"model":"gemini-3.5-flash","messages":[{"role":"user","content":"Hello!"}]}'
+  -d '{"model":"gemini-flash","messages":[{"role":"user","content":"Hello!"}]}'
 ```
 
 #### PowerShell (Windows)
 
 ```powershell
-curl.exe --% http://127.0.0.1:8081/v1/chat/completions -H "Content-Type: application/json" -H "Authorization: Bearer sk-your-key" -d "{\"model\":\"gemini-3.5-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello!\"}]}"
+curl.exe --% http://127.0.0.1:8081/v1/chat/completions -H "Content-Type: application/json" -H "Authorization: Bearer sk-your-key" -d "{\"model\":\"gemini-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello!\"}]}"
 ```
 
 > Note: On Windows PowerShell, use `curl.exe` and `--%` so PowerShell does not reinterpret JSON quoting or curl options.
@@ -88,13 +88,15 @@ Supports Google native API endpoints:
 
 | Model | Description | Output |
 |-------|-------------|--------|
-| `gemini-3.6-flash` | All-around model (latest) | ~12k chars |
-| `gemini-3.5-flash` | Alias for gemini-3.6-flash | ~12k chars |
+| `gemini-flash` | Fast all-around model (`MODE_CATEGORY_FAST`) | ~12k chars |
 | `gemini-3.5-flash-thinking` | Extended thinking, longest output | **~20k chars** |
 | `gemini-3.5-flash-thinking-lite` | Adaptive thinking depth | ~15k chars |
 | `gemini-3.1-pro` | Advanced math & code (needs cookie) | ~12k chars |
+| `gemini-3.1-pro-enhanced` | Pro with enhanced output (experimental) | varies |
 | `gemini-auto` | Auto model selection | varies |
 | `gemini-flash-lite` | Fastest answers, lightweight | ~10k chars |
+| `gemini-flash-plus` | Flash Plus (`MODE_CATEGORY_FLASH_PLUS`, may need paid account) | varies |
+| `gemini-ultra` | Ultra (`MODE_CATEGORY_ULTRA`, needs paid account) | varies |
 
 ### Thinking Depth
 
@@ -235,7 +237,7 @@ Works with Clash, V2Ray, Shadowsocks, or any HTTP proxy.
 
 ```python
 resp = client.chat.completions.create(
-    model="gemini-3.5-flash",
+    model="gemini-flash",
     messages=[{"role": "user", "content": "What's the weather in Tokyo?"}],
     tools=[{
         "type": "function",
@@ -255,7 +257,7 @@ Responses API. Use either HTTP(S) image URLs or base64 data URLs:
 
 ```python
 resp = client.chat.completions.create(
-    model="gemini-3.6-flash",
+    model="gemini-flash",
     messages=[{
         "role": "user",
         "content": [

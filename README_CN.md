@@ -46,7 +46,7 @@ python gemini_web2api.py
 curl http://localhost:8081/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer sk-your-key" \
-  -d '{"model":"gemini-3.5-flash","messages":[{"role":"user","content":"你好!"}]}'
+  -d '{"model":"gemini-flash","messages":[{"role":"user","content":"你好!"}]}'
 ```
 
 ### OpenAI Python SDK
@@ -78,13 +78,15 @@ gemini
 
 | 模型 | 说明 | 输出量 |
 |------|------|--------|
-| `gemini-3.6-flash` | 全能模型 (最新) | ~1.2万字 |
-| `gemini-3.5-flash` | gemini-3.6-flash 别名 | ~1.2万字 |
+| `gemini-flash` | 全能快速模型 (`MODE_CATEGORY_FAST`) | ~1.2万字 |
 | `gemini-3.5-flash-thinking` | 扩展思考, 最长输出 | **~2万字** |
 | `gemini-3.5-flash-thinking-lite` | 自适应思考深度 | ~1.5万字 |
 | `gemini-3.1-pro` | 高级数学与代码 (需 cookie) | ~1.2万字 |
+| `gemini-3.1-pro-enhanced` | 增强输出 Pro (实验性) | 不定 |
 | `gemini-auto` | 自动选择模型 | 不定 |
 | `gemini-flash-lite` | 最快响应, 轻量 | ~1万字 |
+| `gemini-flash-plus` | Flash Plus (`MODE_CATEGORY_FLASH_PLUS`, 可能需要付费账号) | 不定 |
+| `gemini-ultra` | Ultra (`MODE_CATEGORY_ULTRA`, 需付费账号) | 不定 |
 
 ### 思考深度
 
@@ -228,7 +230,7 @@ HTTP(S) URL 或 base64 data URL:
 
 ```python
 resp = client.chat.completions.create(
-    model="gemini-3.6-flash",
+    model="gemini-flash",
     messages=[{
         "role": "user",
         "content": [

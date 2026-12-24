@@ -43,6 +43,7 @@ _BARD_ERROR_RE = re.compile(r'BardErrorInfo["\'\s,:]*\[(\d+)\]')
 class GeminiThrottleError(RuntimeError):
     """Raised when Gemini upstream throttles the request (e.g. BardErrorInfo [1095])."""
 
+
 DEFAULT_PUSH_ID = "feeds/mcudyrk2a4khkz"
 DEFAULT_PCTX = "CgcSBWjK7pYx"
 USER_AGENT = (
@@ -68,7 +69,6 @@ _UNCLOSED_CARD_URL_RE = re.compile(
     r"(?:!?\[[^\]]*\]\()?https?://(?:[a-zA-Z0-9_-]+\.)?googleusercontent\.com/"
     r"(?:card_content|generated_image|image_generation)[^\s\)]*$"
 )
-_BARD_ERR_RE = _BARD_ERROR_RE
 _SNLM0E_RE = re.compile(r'"SNlM0e"\s*:\s*"([^"]+)"')
 _CFB2H_RE = re.compile(r'"cfb2h"\s*:\s*"([^"]+)"')
 _PUSH_ID_RE = re.compile(r'"qKIAYe"\s*:\s*"([^"]+)"')
@@ -777,10 +777,6 @@ def _strip_incomplete_tail(text: str) -> str:
     return text
 
 
-def _check_bard_error(text: str) -> None:
-    _raise_if_bard_error(text)
-
-
 def _parse_wrb_line(line: str) -> tuple[list[str], bool]:
     """Parse a single wrb.fr line once, returning (texts, is_turn_complete)."""
     if '"wrb.fr"' not in line:
@@ -814,18 +810,6 @@ def _parse_wrb_line(line: str) -> tuple[list[str], bool]:
                 if isinstance(t, str) and t:
                     texts.append(t)
     return texts, is_complete
-
-
-def _extract_texts_from_line(line: str) -> list:
-    """Parse a single wrb.fr line and return list of text strings found."""
-    texts, _ = _parse_wrb_line(line)
-    return texts
-
-
-def _is_turn_complete(line: str) -> bool:
-    """Detect if a wrb.fr line signifies the end of Gemini's response turn."""
-    _, is_complete = _parse_wrb_line(line)
-    return is_complete
 
 
 def _raise_if_bard_error(text: str) -> None:
@@ -1023,8 +1007,15 @@ def generate_stream(
                         url = _get_url()
                         headers = _build_headers()
                         continue
+                if resp.status_code >= 400:
+                    try:
+                        resp.read()
+                        log(f"Gemini stream HTTP {resp.status_code} Error Details: {resp.text[:300]}")
+                    except Exception:
+                        pass
                 resp.raise_for_status()
                 buf = ""
+                turn_done = False
                 for chunk in resp.iter_text():
                     prev_tail = buf[-64:] if buf else ""
                     buf += chunk
@@ -1045,18 +1036,16 @@ def generate_stream(
                                 if delta:
                                     yield delta
                         if emitted_raw_text and is_complete:
-                            final_clean = clean_text(emitted_raw_text, strip=False)
-                            if len(final_clean) > len(emitted_clean_text) and final_clean.startswith(emitted_clean_text):
-                                tail = final_clean[len(emitted_clean_text):]
-                                emitted_clean_text = final_clean
-                                if tail:
-                                    yield tail
-                            resp.close()
-                            return
+                            turn_done = True
+                            break
+                    if turn_done:
+                        resp.close()
+                        break
                 if emitted_raw_text:
                     final_clean = clean_text(emitted_raw_text, strip=False)
                     if len(final_clean) > len(emitted_clean_text) and final_clean.startswith(emitted_clean_text):
                         tail = final_clean[len(emitted_clean_text):]
+                        emitted_clean_text = final_clean
                         if tail:
                             yield tail
             return
