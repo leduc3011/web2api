@@ -387,6 +387,7 @@ class ServerAutoRecovery401Tests(unittest.TestCase):
         CONFIG.clear()
         CONFIG.update(self.orig_config)
 
+    @mock.patch("gemini_web2api.gemini.HAS_HTTPX", False)
     @mock.patch("gemini_web2api.gemini.refresh_gemini_tokens", return_value=True)
     @mock.patch("gemini_web2api.gemini.rotate_1psidts", return_value="refreshed_ts")
     @mock.patch("urllib.request.urlopen")
@@ -441,6 +442,86 @@ class ServerAutoRecovery401Tests(unittest.TestCase):
         self.assertIn("Streaming answer", "".join(deltas))
         mock_rotate.assert_called_once_with(force=True)
         mock_refresh.assert_called_once_with(force=True)
+
+    @mock.patch("gemini_web2api.gemini.HAS_HTTPX", True)
+    @mock.patch("gemini_web2api.gemini.refresh_gemini_tokens", return_value=True)
+    @mock.patch("gemini_web2api.gemini.rotate_1psidts")
+    @mock.patch("gemini_web2api.gemini._get_httpx_client")
+    def test_generate_httpx_refreshes_on_405(self, mock_get_client, mock_rotate, mock_refresh):
+        resp_405 = mock.MagicMock()
+        resp_405.status_code = 405
+
+        resp_200 = mock.MagicMock()
+        resp_200.status_code = 200
+        inner = [None, None, None, None, [[None, ["Answer after 405 refresh"]]]] + [None] * 50
+        payload_line = json.dumps([["wrb.fr", None, json.dumps(inner)]])
+        resp_200.iter_lines.return_value = [payload_line]
+
+        ctx_405 = mock.MagicMock()
+        ctx_405.__enter__.return_value = resp_405
+        ctx_200 = mock.MagicMock()
+        ctx_200.__enter__.return_value = resp_200
+
+        mock_client = mock.MagicMock()
+        mock_client.stream.side_effect = [ctx_405, ctx_200]
+        mock_get_client.return_value = mock_client
+
+        result = generate("Hello", 1, 4)
+        self.assertEqual(result, "Answer after 405 refresh")
+        mock_rotate.assert_not_called()
+        mock_refresh.assert_called_once_with(force=True)
+
+    @mock.patch("gemini_web2api.gemini.HAS_HTTPX", True)
+    @mock.patch("gemini_web2api.gemini._get_httpx_client")
+    def test_generate_stream_buffers_split_internal_code_block(self, mock_get_client):
+        def _line(text):
+            inner = [None, None, None, None, [[None, [text]]]] + [None] * 50
+            return json.dumps([["wrb.fr", None, json.dumps(inner)]]) + "\n"
+
+        resp_200 = mock.MagicMock()
+        resp_200.status_code = 200
+        resp_200.iter_text.return_value = [
+            _line("Start "),
+            _line("Start ```python?code_stdout&code_event_index=0\nprint(1)"),
+            _line("Start ```python?code_stdout&code_event_index=0\nprint(1)\n```\nEnd"),
+        ]
+        stream_ctx = mock.MagicMock()
+        stream_ctx.__enter__.return_value = resp_200
+        mock_client = mock.MagicMock()
+        mock_client.stream.return_value = stream_ctx
+        mock_get_client.return_value = mock_client
+
+        output = "".join(generate_stream("Code test", 1, 4))
+        self.assertEqual(output, "Start End")
+
+    def test_parse_wrb_line_handles_short_completion_frame(self):
+        from gemini_web2api.gemini import _parse_wrb_line
+
+        inner = [None] * 15
+        inner[14] = True
+        short_line = json.dumps([["wrb.fr", None, json.dumps(inner)]])
+        self.assertLess(len(short_line), 200)
+        texts, is_complete = _parse_wrb_line(short_line)
+        self.assertEqual(texts, [])
+        self.assertTrue(is_complete)
+
+    @mock.patch("gemini_web2api.gemini.load_cookie", return_value=("__Secure-1PSID=stale", "sap"))
+    @mock.patch(
+        "gemini_web2api.gemini.fetch_gemini_page_tokens",
+        return_value={
+            "xsrf_token": "LOGIN_PAGE_XSRF",
+            "gemini_bl": "boq_identityfrontendauthuiserver_20261215.06_p1",
+        },
+    )
+    @mock.patch("gemini_web2api.gemini.update_cookie_metadata")
+    def test_refresh_tokens_rejects_identity_login_page(self, mock_update, _mock_fetch, _mock_load):
+        from gemini_web2api.gemini import refresh_gemini_tokens
+
+        CONFIG["xsrf_token"] = "original_xsrf"
+        ok = refresh_gemini_tokens(force=True)
+        self.assertFalse(ok)
+        self.assertEqual(CONFIG["xsrf_token"], "original_xsrf")
+        mock_update.assert_not_called()
 
 
 class ThreadedServerLifecycleTests(unittest.TestCase):
@@ -501,6 +582,25 @@ class SaveCookieFileTests(unittest.TestCase):
             files = os.listdir(self.temp_dir.name)
             tmp_files = [f for f in files if ".tmp." in f]
             self.assertEqual(tmp_files, [])
+        finally:
+            CONFIG["cookie_file"] = orig_file
+
+    def test_update_cookie_metadata_preserves_existing_fields(self):
+        from gemini_web2api.gemini import update_cookie_metadata
+
+        cookie_file = os.path.join(self.temp_dir.name, "auth.json")
+        with open(cookie_file, "w", encoding="utf-8") as f:
+            json.dump({"cookie": "__Secure-1PSID=abc", "sapisid": "sap"}, f)
+        orig_file = CONFIG.get("cookie_file")
+        CONFIG["cookie_file"] = cookie_file
+        try:
+            ok = update_cookie_metadata({"page_tokens": {"push_id": "p1"}})
+            self.assertTrue(ok)
+            with open(cookie_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self.assertEqual(data["cookie"], "__Secure-1PSID=abc")
+            self.assertEqual(data["sapisid"], "sap")
+            self.assertEqual(data["page_tokens"], {"push_id": "p1"})
         finally:
             CONFIG["cookie_file"] = orig_file
 

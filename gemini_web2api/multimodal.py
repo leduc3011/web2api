@@ -1,10 +1,10 @@
 """Multimodal: Scotty resumable upload for Gemini image input."""
-import base64
-import gzip
+from __future__ import annotations
+
 import io
 import json
 import os
-import re
+import threading
 import time
 import urllib.request
 from urllib.parse import urlparse
@@ -15,80 +15,68 @@ try:
 except ImportError:
     HAS_HTTPX = False
 
-from . import networking
+from . import networking  # noqa: F401 - applies IPv4-first DNS preference on import
 from .config import CONFIG
-from .gemini import load_cookie, make_sapisidhash, _get_ssl_ctx, log
+from .gemini import (
+    DEFAULT_PCTX,
+    DEFAULT_PUSH_ID,
+    USER_AGENT,
+    fetch_gemini_page_tokens,
+    load_cookie,
+    log,
+    make_sapisidhash,
+    update_cookie_metadata,
+    urlopen_with_proxy,
+)
+
+_MAX_IMAGE_BYTES = 5 * 1024 * 1024
+_MAX_FETCH_BYTES = 25 * 1024 * 1024
+
+_page_tokens_cache = {"tokens": {}, "ts": 0.0}
+_page_tokens_lock = threading.Lock()
+_upload_client = None
+_upload_client_proxy = None
+_upload_client_lock = threading.Lock()
+
+
+def _get_upload_client():
+    global _upload_client, _upload_client_proxy
+    if not HAS_HTTPX:
+        return None
+    proxy = CONFIG.get("proxy")
+    if _upload_client is None or _upload_client_proxy != proxy:
+        with _upload_client_lock:
+            if _upload_client is None or _upload_client_proxy != proxy:
+                transport = httpx.HTTPTransport(proxy=proxy) if proxy else None
+                timeout = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=10.0)
+                _upload_client = httpx.Client(transport=transport, timeout=timeout, verify=True)
+                _upload_client_proxy = proxy
+    return _upload_client
 
 
 def _get_page_tokens() -> dict:
     """Fetch WIZ_global_data tokens from Gemini page (Push-ID, X-Client-Pctx)."""
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Encoding": "gzip, deflate",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Origin": "https://gemini.google.com",
-        "Referer": "https://gemini.google.com/",
-    }
-    cookie_str, sapisid = load_cookie()
-    if cookie_str:
-        headers["Cookie"] = cookie_str
-    if sapisid:
-        headers["Authorization"] = make_sapisidhash(sapisid)
     try:
-        req = urllib.request.Request("https://gemini.google.com/app", headers=headers)
-        proxy = CONFIG.get("proxy")
-        if proxy:
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
-                urllib.request.HTTPSHandler(context=_get_ssl_ctx()),
-            )
-            resp = opener.open(req, timeout=15)
-        else:
-            resp = urllib.request.urlopen(req, context=_get_ssl_ctx(), timeout=15)
-
-        raw_content = resp.read()
-        if resp.headers.get("Content-Encoding") == "gzip":
-            try:
-                html = gzip.decompress(raw_content).decode("utf-8", errors="ignore")
-            except Exception:
-                html = raw_content.decode("utf-8", errors="ignore")
-        else:
-            html = raw_content.decode("utf-8", errors="ignore")
-
-        tokens = {}
-        for key, pattern in [
-            ("push_id", r'"qKIAYe":"([^"]+)"'),
-            ("pctx", r'"Ylro7b":"([^"]+)"'),
-            ("at", r'"thykhd":"([^"]+)"'),
-        ]:
-            m = re.search(pattern, html)
-            if m:
-                tokens[key] = m.group(1)
-        if "push_id" not in tokens:
-            tokens["push_id"] = "feeds/mcudyrk2a4khkz"
-        if "pctx" not in tokens:
-            tokens["pctx"] = "CgcSBWjK7pYx"
-        return tokens
+        tokens = fetch_gemini_page_tokens(include_defaults=True)
+        return {k: tokens[k] for k in ("push_id", "pctx", "at") if k in tokens}
     except Exception as e:
         log(f"Page token fetch failed: {e}")
         return {}
 
 
-_page_tokens_cache = {"tokens": {}, "ts": 0}
-
-
 def set_cached_page_tokens(tokens: dict):
     if tokens:
-        _page_tokens_cache["tokens"].update(tokens)
-        _page_tokens_cache["ts"] = time.time()
+        with _page_tokens_lock:
+            _page_tokens_cache["tokens"].update(tokens)
+            _page_tokens_cache["ts"] = time.time()
 
 
 def _cached_page_tokens() -> dict:
     now = time.time()
     # 1. Check in-memory cache (valid for 1 hour)
-    if _page_tokens_cache["tokens"] and (now - _page_tokens_cache["ts"] < 3600):
-        return _page_tokens_cache["tokens"]
+    with _page_tokens_lock:
+        if _page_tokens_cache["tokens"] and (now - _page_tokens_cache["ts"] < 3600):
+            return dict(_page_tokens_cache["tokens"])
 
     # 2. Check disk cookie_file if present
     cookie_file = CONFIG.get("cookie_file")
@@ -96,36 +84,29 @@ def _cached_page_tokens() -> dict:
         try:
             with open(cookie_file, "r", encoding="utf-8") as f:
                 cdata = json.load(f)
-            disk_tokens = cdata.get("page_tokens")
+            disk_tokens = cdata.get("page_tokens") if isinstance(cdata, dict) else None
             if disk_tokens and isinstance(disk_tokens, dict):
-                if not disk_tokens.get("push_id"):
-                    disk_tokens["push_id"] = "feeds/mcudyrk2a4khkz"
-                if not disk_tokens.get("pctx"):
-                    disk_tokens["pctx"] = "CgcSBWjK7pYx"
-                _page_tokens_cache["tokens"] = disk_tokens
-                _page_tokens_cache["ts"] = now
-                return disk_tokens
+                disk_tokens = dict(disk_tokens)
+                disk_tokens.setdefault("push_id", DEFAULT_PUSH_ID)
+                disk_tokens.setdefault("pctx", DEFAULT_PCTX)
+                with _page_tokens_lock:
+                    _page_tokens_cache["tokens"] = disk_tokens
+                    _page_tokens_cache["ts"] = now
+                return dict(disk_tokens)
         except Exception:
             pass
 
     # 3. Otherwise fetch from web
     tokens = _get_page_tokens()
     if tokens:
-        _page_tokens_cache["tokens"] = tokens
-        _page_tokens_cache["ts"] = now
-        # Persist to cookie_file for instant future starts
-        if cookie_file and os.path.exists(cookie_file):
-            try:
-                with open(cookie_file, "r", encoding="utf-8") as f:
-                    cdata = json.load(f)
-                cdata["page_tokens"] = tokens
-                tmp = f"{cookie_file}.tmp.{os.getpid()}"
-                with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(cdata, f, indent=2, ensure_ascii=False)
-                os.replace(tmp, cookie_file)
-            except Exception:
-                pass
-    return _page_tokens_cache["tokens"]
+        with _page_tokens_lock:
+            _page_tokens_cache["tokens"] = tokens
+            _page_tokens_cache["ts"] = now
+        update_cookie_metadata({"page_tokens": tokens})
+        return dict(tokens)
+
+    with _page_tokens_lock:
+        return dict(_page_tokens_cache["tokens"])
 
 
 def detect_image_mime(image_bytes: bytes, fallback: str = "image/png") -> str:
@@ -153,25 +134,26 @@ def detect_image_mime(image_bytes: bytes, fallback: str = "image/png") -> str:
     return fallback
 
 
-def optimize_image_for_upload(image_bytes: bytes, max_dim: int = 2560, quality: int = 92) -> tuple[bytes, str]:
-    """Preserve lossless image data for charts while safely resizing excessively large images (>5MB or >2560px)."""
+def optimize_image_for_upload(
+    image_bytes: bytes,
+    mime_type: str | None = None,
+    max_dim: int = 2560,
+    quality: int = 92,
+) -> tuple[bytes, str]:
+    """Preserve lossless image data while safely resizing excessively large images (>5MB or >max_dim)."""
+    fallback_mime = mime_type or "image/png"
     if not image_bytes:
-        return image_bytes, "image/png"
-    mime = detect_image_mime(image_bytes)
-    # Most charts are under 5MB and do not need lossy compression or resizing
-    if len(image_bytes) <= 5 * 1024 * 1024:
-        try:
-            from PIL import Image
-            with Image.open(io.BytesIO(image_bytes)) as img:
-                if max(img.size) <= max_dim:
-                    return image_bytes, mime
-        except Exception:
-            return image_bytes, mime
+        return image_bytes, fallback_mime
+    mime = detect_image_mime(image_bytes, fallback_mime)
 
     try:
         from PIL import Image
+    except ImportError:
+        return image_bytes, mime
+
+    try:
         with Image.open(io.BytesIO(image_bytes)) as img:
-            if max(img.size) <= max_dim and len(image_bytes) <= 5 * 1024 * 1024:
+            if len(image_bytes) <= _MAX_IMAGE_BYTES and max(img.size) <= max_dim:
                 return image_bytes, mime
             if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
                 bg = Image.new("RGB", img.size, (255, 255, 255))
@@ -191,17 +173,40 @@ def optimize_image_for_upload(image_bytes: bytes, max_dim: int = 2560, quality: 
         return image_bytes, mime
 
 
+def _extract_upload_url(headers) -> str:
+    upload_url = headers.get("X-Goog-Upload-URL") or headers.get("x-goog-upload-url")
+    if not upload_url:
+        raise RuntimeError(f"No upload URL in response headers: {dict(headers)}")
+    return upload_url
+
+
+def _validate_file_ref(text: str, filename: str) -> str:
+    file_ref = text.strip()
+    if not file_ref or not file_ref.startswith("/"):
+        raise RuntimeError(f"Invalid file reference: {file_ref[:100]}")
+    log(f"Image uploaded: {filename} -> {file_ref[:50]}...")
+    return file_ref
+
+
 def upload_image(image_bytes: bytes, filename: str = "image.png", mime_type: str = "image/png") -> str:
     """Upload image via Scotty resumable upload. Returns file reference path."""
     tokens = _cached_page_tokens()
-    push_id = tokens.get("push_id", "feeds/mcudyrk2a4khkz")
-    pctx = tokens.get("pctx", "CgcSBWjK7pYx")
+    push_id = tokens.get("push_id", DEFAULT_PUSH_ID)
+    pctx = tokens.get("pctx", DEFAULT_PCTX)
 
     cookie_str, sapisid = load_cookie()
-    proxy = CONFIG.get("proxy")
+    common_headers = {
+        "User-Agent": USER_AGENT,
+        "Origin": "https://gemini.google.com",
+        "Referer": "https://gemini.google.com/",
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "cross-site",
+    }
 
     # Step 1: Resumable upload handshake headers
     start_headers = {
+        **common_headers,
         "Push-ID": push_id,
         "X-Tenant-Id": "bard-storage",
         "X-Client-Pctx": pctx,
@@ -210,12 +215,6 @@ def upload_image(image_bytes: bytes, filename: str = "image.png", mime_type: str
         "X-Goog-Upload-Protocol": "resumable",
         "X-Goog-Upload-Command": "start",
         "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
-        "Origin": "https://gemini.google.com",
-        "Referer": "https://gemini.google.com/",
-        "Sec-Fetch-Dest": "empty",
-        "Sec-Fetch-Mode": "cors",
-        "Sec-Fetch-Site": "cross-site",
     }
     if cookie_str:
         start_headers["Cookie"] = cookie_str
@@ -226,96 +225,68 @@ def upload_image(image_bytes: bytes, filename: str = "image.png", mime_type: str
 
     # Step 2: Binary data finalize headers
     upload_headers = {
+        **common_headers,
         "X-Goog-Upload-Command": "upload, finalize",
         "X-Goog-Upload-Offset": "0",
         "Content-Type": "application/octet-stream",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
-        "Origin": "https://gemini.google.com",
-        "Referer": "https://gemini.google.com/",
-        "Sec-Fetch-Dest": "empty",
-        "Sec-Fetch-Mode": "cors",
-        "Sec-Fetch-Site": "cross-site",
     }
 
-    # Fast path: httpx with connection reuse across handshake and binary transfer
-    if HAS_HTTPX:
+    # Fast path: pooled httpx client with connection reuse across uploads
+    client = _get_upload_client()
+    if client is not None:
         try:
-            transport = httpx.HTTPTransport(proxy=proxy) if proxy else None
-            timeout = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=10.0)
-            with httpx.Client(transport=transport, timeout=timeout, verify=True) as client:
-                resp = client.post(start_url, headers=start_headers)
-                resp.raise_for_status()
-                upload_url = resp.headers.get("X-Goog-Upload-URL") or resp.headers.get("x-goog-upload-url")
-                if not upload_url:
-                    raise RuntimeError(f"No upload URL in response headers: {dict(resp.headers)}")
-                log(f"Upload session started: {upload_url[:80]}...")
+            resp = client.post(start_url, headers=start_headers)
+            resp.raise_for_status()
+            upload_url = _extract_upload_url(resp.headers)
+            log(f"Upload session started: {upload_url[:80]}...")
 
-                resp2 = client.post(upload_url, headers=upload_headers, content=image_bytes)
-                resp2.raise_for_status()
-                file_ref = resp2.text.strip()
-                if not file_ref or not file_ref.startswith("/"):
-                    raise RuntimeError(f"Invalid file reference: {file_ref[:100]}")
-                log(f"Image uploaded: {filename} -> {file_ref[:50]}...")
-                return file_ref
-        except Exception as e:
-            log(f"httpx upload encountered error ({e}), falling back to urllib")
+            resp2 = client.post(upload_url, headers=upload_headers, content=image_bytes)
+            resp2.raise_for_status()
+            return _validate_file_ref(resp2.text, filename)
+        except (httpx.TransportError, OSError) as e:
+            log(f"httpx upload transport error ({e}), falling back to urllib")
 
     # Fallback path: urllib
-    ctx = _get_ssl_ctx()
     req = urllib.request.Request(start_url, data=b"", headers=start_headers, method="POST")
-    if proxy:
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
-            urllib.request.HTTPSHandler(context=ctx)
-        )
-        resp = opener.open(req, timeout=15)
-    else:
-        resp = urllib.request.urlopen(req, context=ctx, timeout=15)
-
-    upload_url = resp.headers.get("X-Goog-Upload-URL") or resp.headers.get("x-goog-upload-url")
-    if not upload_url:
-        raise RuntimeError(f"No upload URL in response headers: {dict(resp.headers)}")
+    resp = urlopen_with_proxy(req, timeout=15)
+    try:
+        upload_url = _extract_upload_url(resp.headers)
+    finally:
+        resp.close()
 
     log(f"Upload session started: {upload_url[:80]}...")
 
     req2 = urllib.request.Request(upload_url, data=image_bytes, headers=upload_headers, method="POST")
-    if proxy:
-        resp2 = opener.open(req2, timeout=30)
-    else:
-        resp2 = urllib.request.urlopen(req2, context=ctx, timeout=30)
-
-    file_ref = resp2.read().decode().strip()
-    if not file_ref or not file_ref.startswith("/"):
-        raise RuntimeError(f"Invalid file reference: {file_ref[:100]}")
-
-    log(f"Image uploaded: {filename} -> {file_ref[:50]}...")
-    return file_ref
+    resp2 = urlopen_with_proxy(req2, timeout=30)
+    try:
+        return _validate_file_ref(resp2.read().decode("utf-8", errors="replace"), filename)
+    finally:
+        resp2.close()
 
 
-def fetch_image_bytes(url: str) -> bytes:
-    """Fetch image from URL."""
+def fetch_image_bytes(url: str, max_bytes: int = _MAX_FETCH_BYTES) -> bytes:
+    """Fetch image from URL with a safety size cap."""
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
         log(f"Image fetch skipped for unsupported URL scheme: {parsed.scheme or 'none'}")
         return b""
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        proxy = CONFIG.get("proxy")
-        if proxy:
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
-                urllib.request.HTTPSHandler(context=_get_ssl_ctx()),
-            )
-            resp = opener.open(req, timeout=30)
-        else:
-            resp = urllib.request.urlopen(req, context=_get_ssl_ctx(), timeout=30)
-        return resp.read()
+        resp = urlopen_with_proxy(req, timeout=30)
+        try:
+            data = resp.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                log(f"Image fetch aborted: response exceeds {max_bytes} bytes")
+                return b""
+            return data
+        finally:
+            resp.close()
     except Exception as e:
         log(f"Image fetch failed: {e}")
         return b""
 
 
-def upload_images(images: list) -> list:
+def upload_images(images: list) -> list | None:
     """Upload parsed image parts and return Gemini file references. Returns None if no images."""
     if not images:
         return None
@@ -329,11 +300,10 @@ def upload_images(images: list) -> list:
             mime = mime or "image/png"
         if not data:
             raise RuntimeError("image fetch failed")
-        data, mime = optimize_image_for_upload(data)
+        data, mime = optimize_image_for_upload(data, mime)
         try:
             ref = upload_image(data, "image.png", mime or "image/png")
             file_refs.append(ref)
         except Exception as e:
             raise RuntimeError(f"image upload failed: {e}") from e
     return file_refs if file_refs else None
-

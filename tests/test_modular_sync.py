@@ -197,7 +197,7 @@ class StreamingEndpointTests(unittest.TestCase):
         status, headers, body = self.post_json(
             "/v1/chat/completions",
             {
-                "model": "gemini-3.6-flash",
+                "model": "gemini-flash",
                 "messages": [{"role": "user", "content": "hello"}],
                 "stream": True,
             },
@@ -215,12 +215,27 @@ class StreamingEndpointTests(unittest.TestCase):
         self.assertEqual(chunks[2]["choices"][0]["delta"], {"content": "lo"})
         self.assertTrue(body.endswith("data: [DONE]\n\n"))
 
+    @mock.patch("gemini_web2api.server.generate_stream", side_effect=RuntimeError("401 Unauthorized"))
+    def test_chat_stream_returns_502_when_upstream_fails_before_first_chunk(self, _generate_stream):
+        status, headers, body = self.post_json(
+            "/v1/chat/completions",
+            {
+                "model": "gemini-flash",
+                "messages": [{"role": "user", "content": "hello"}],
+                "stream": True,
+            },
+        )
+
+        self.assertEqual(status, 502)
+        self.assertIn("application/json", headers["Content-Type"])
+        self.assertIn("401 Unauthorized", json.loads(body)["error"]["message"])
+
     @mock.patch("gemini_web2api.server.generate", return_value="chunked ok")
     def test_chat_accepts_chunked_body(self, _generate):
         status, _, body = self.post_chunked_json(
             "/v1/chat/completions",
             {
-                "model": "gemini-3.6-flash",
+                "model": "gemini-flash",
                 "messages": [{"role": "user", "content": "hello"}],
             },
         )
@@ -228,7 +243,7 @@ class StreamingEndpointTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["choices"][0]["message"]["content"], "chunked ok")
 
-    @mock.patch("gemini_web2api.server.upload_image", return_value="/uploaded/image-ref")
+    @mock.patch("gemini_web2api.multimodal.upload_image", return_value="/uploaded/image-ref")
     @mock.patch("gemini_web2api.server.generate", return_value="looks good")
     def test_chat_accepts_openai_image_url_data_url(self, generate, upload_image):
         image_data = base64.b64encode(b"fake png").decode()
@@ -236,7 +251,7 @@ class StreamingEndpointTests(unittest.TestCase):
         status, _, body = self.post_json(
             "/v1/chat/completions",
             {
-                "model": "gemini-3.6-flash",
+                "model": "gemini-flash",
                 "messages": [{
                     "role": "user",
                     "content": [
@@ -258,14 +273,14 @@ class StreamingEndpointTests(unittest.TestCase):
         self.assertIn("[Image attached]", generate.call_args.args[0])
         self.assertEqual(json.loads(body)["choices"][0]["message"]["content"], "looks good")
 
-    @mock.patch("gemini_web2api.server.fetch_image_bytes", return_value=b"\xff\xd8\xffremote jpeg")
-    @mock.patch("gemini_web2api.server.upload_image", return_value="/uploaded/remote-ref")
+    @mock.patch("gemini_web2api.multimodal.fetch_image_bytes", return_value=b"\xff\xd8\xffremote jpeg")
+    @mock.patch("gemini_web2api.multimodal.upload_image", return_value="/uploaded/remote-ref")
     @mock.patch("gemini_web2api.server.generate", return_value="remote ok")
     def test_responses_accepts_input_image_url(self, generate, upload_image, fetch_image_bytes):
         status, _, _ = self.post_json(
             "/v1/responses",
             {
-                "model": "gemini-3.6-flash",
+                "model": "gemini-flash",
                 "input": [{
                     "role": "user",
                     "content": [
@@ -285,7 +300,7 @@ class StreamingEndpointTests(unittest.TestCase):
         self.assertEqual(generate.call_args.args[3], ["/uploaded/remote-ref"])
         self.assertIn("[Image attached]", generate.call_args.args[0])
 
-    @mock.patch("gemini_web2api.server.upload_image", return_value="/uploaded/image-ref")
+    @mock.patch("gemini_web2api.multimodal.upload_image", return_value="/uploaded/image-ref")
     @mock.patch("gemini_web2api.server.generate", return_value="top-level image ok")
     def test_responses_accepts_top_level_input_image(self, generate, upload_image):
         image_data = base64.b64encode(b"fake png").decode()
@@ -293,7 +308,7 @@ class StreamingEndpointTests(unittest.TestCase):
         status, _, _ = self.post_json(
             "/v1/responses",
             {
-                "model": "gemini-3.6-flash",
+                "model": "gemini-flash",
                 "input": [
                     {"type": "input_text", "text": "What is shown?"},
                     {
@@ -310,12 +325,12 @@ class StreamingEndpointTests(unittest.TestCase):
         self.assertIn("What is shown?", generate.call_args.args[0])
         self.assertIn("[Image attached]", generate.call_args.args[0])
 
-    @mock.patch("gemini_web2api.server.upload_image", side_effect=RuntimeError("upload denied"))
+    @mock.patch("gemini_web2api.multimodal.upload_image", side_effect=RuntimeError("upload denied"))
     def test_google_image_upload_failure_returns_502(self, _upload_image):
         image_data = base64.b64encode(b"fake png").decode()
 
         status, _, body = self.post_json(
-            "/v1beta/models/gemini-3.6-flash:generateContent",
+            "/v1beta/models/gemini-flash:generateContent",
             {
                 "contents": [{
                     "role": "user",
@@ -335,7 +350,7 @@ class StreamingEndpointTests(unittest.TestCase):
     @mock.patch("gemini_web2api.server.generate_stream", return_value=iter(["streamed"]))
     def test_google_stream_generate_content_uses_sse(self, _generate_stream):
         status, headers, body = self.post_json(
-            "/v1beta/models/gemini-3.6-flash:streamGenerateContent",
+            "/v1beta/models/gemini-flash:streamGenerateContent",
             {
                 "contents": [{
                     "role": "user",
@@ -353,7 +368,7 @@ class StreamingEndpointTests(unittest.TestCase):
         status, headers, body = self.post_json(
             "/v1/responses",
             {
-                "model": "gemini-3.6-flash",
+                "model": "gemini-flash",
                 "input": "hello",
                 "stream": True,
             },
@@ -403,7 +418,7 @@ class StreamingEndpointTests(unittest.TestCase):
         status, _, body = self.post_json(
             "/v1/responses",
             {
-                "model": "gemini-3.6-flash",
+                "model": "gemini-flash",
                 "input": "weather",
                 "tools": [
                     {
@@ -439,6 +454,72 @@ class StreamingEndpointTests(unittest.TestCase):
         self.assertEqual(events[3][1]["delta"], '{"city":"Shanghai"}')
         self.assertEqual(events[4][1]["arguments"], '{"city":"Shanghai"}')
         self.assertEqual(events[-1][1]["response"]["output"][0]["name"], "get_weather")
+
+    def test_invalid_content_length_returns_400(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        connection.putrequest("POST", "/v1/chat/completions")
+        connection.putheader("Content-Type", "application/json")
+        connection.putheader("Content-Length", "not-a-number")
+        connection.endheaders()
+        response = connection.getresponse()
+        body = response.read().decode()
+        connection.close()
+
+        self.assertEqual(response.status, 400)
+        self.assertIn("invalid Content-Length", json.loads(body)["error"]["message"])
+
+    def test_oversized_content_length_returns_413(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        connection.putrequest("POST", "/v1/chat/completions")
+        connection.putheader("Content-Type", "application/json")
+        connection.putheader("Content-Length", str(60 * 1024 * 1024))
+        connection.endheaders()
+        response = connection.getresponse()
+        body = response.read().decode()
+        connection.close()
+
+        self.assertEqual(response.status, 413)
+        self.assertIn("too large", json.loads(body)["error"]["message"])
+
+
+class ToolParsingSafetyTests(unittest.TestCase):
+    def test_parse_tool_calls_ignores_non_dict_json(self):
+        from gemini_web2api.tools import parse_tool_calls, parse_google_function_calls
+
+        clean, tcs = parse_tool_calls("```tool_call\n[1, 2, 3]\n```\nHello")
+        self.assertEqual(tcs, [])
+        self.assertEqual(clean, "Hello")
+
+        clean_g, fcs = parse_google_function_calls("```function_call\n123\n```\nWorld")
+        self.assertEqual(fcs, [])
+        self.assertEqual(clean_g, "World")
+
+    def test_messages_to_prompt_escapes_tool_call_name(self):
+        prompt, images = messages_to_prompt([{
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "function": {"name": 'weird"name', "arguments": '{"a": 1}'},
+            }],
+        }])
+
+        self.assertEqual(images, [])
+        block = prompt.split("```tool_call\n", 1)[1].split("\n```", 1)[0]
+        parsed = json.loads(block)
+        self.assertEqual(parsed, {"name": 'weird"name', "arguments": {"a": 1}})
+
+
+class ModelResolutionTests(unittest.TestCase):
+    def test_new_modes_and_legacy_alias_fallback(self):
+        from gemini_web2api.models import MODELS, resolve_model
+
+        self.assertNotIn("gemini-3.7-flash", MODELS)
+        self.assertNotIn("gemini-3.6-flash", MODELS)
+        self.assertNotIn("gemini-3.5-flash", MODELS)
+        self.assertEqual(resolve_model("gemini-flash")[:3], ("gemini-flash", 1, 4))
+        self.assertEqual(resolve_model("gemini-flash-plus")[:3], ("gemini-flash-plus", 7, 4))
+        self.assertEqual(resolve_model("gemini-ultra")[:3], ("gemini-ultra", 8, 4))
+        self.assertEqual(resolve_model("gemini-3.6-flash", default="gemini-3.6-flash")[:3], ("gemini-flash", 1, 4))
 
 
 if __name__ == "__main__":

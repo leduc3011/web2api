@@ -1,4 +1,6 @@
 """Tool calling and multimodal message parsing."""
+from __future__ import annotations
+
 import json
 import re
 import uuid
@@ -110,6 +112,11 @@ def messages_to_prompt(messages: list, tools: list = None, tool_choice=None) -> 
         if isinstance(content, list):
             text_parts = []
             for c in content:
+                if isinstance(c, str):
+                    text_parts.append(c)
+                    continue
+                if not isinstance(c, dict):
+                    continue
                 if c.get("type") in ("text", "input_text"):
                     text_parts.append(c.get("text", ""))
                 else:
@@ -125,11 +132,20 @@ def messages_to_prompt(messages: list, tools: list = None, tool_choice=None) -> 
             if msg.get("tool_calls"):
                 tc_strs = []
                 for tc in msg["tool_calls"]:
-                    fn = tc.get("function", {})
-                    tc_strs.append(
-                        f'```tool_call\n{{"name": "{fn.get("name")}", '
-                        f'"arguments": {fn.get("arguments", "{}")}}}\n```'
+                    fn = tc.get("function", {}) if isinstance(tc, dict) else {}
+                    raw_args = fn.get("arguments", "{}")
+                    if isinstance(raw_args, str):
+                        try:
+                            args_obj = json.loads(raw_args)
+                        except (json.JSONDecodeError, ValueError):
+                            args_obj = raw_args
+                    else:
+                        args_obj = raw_args
+                    payload = json.dumps(
+                        {"name": fn.get("name", ""), "arguments": args_obj},
+                        ensure_ascii=False,
                     )
+                    tc_strs.append(f"```tool_call\n{payload}\n```")
                 parts.append(f"[Assistant]: {content or ''}\n" + "\n".join(tc_strs))
             else:
                 parts.append(f"[Assistant]: {content}")
@@ -153,15 +169,16 @@ def parse_tool_calls(text: str) -> tuple:
         last_end = m.end()
         try:
             data = json.loads(m.group(1).strip())
-            tool_calls.append({
-                "id": f"call_{uuid.uuid4().hex[:8]}",
-                "type": "function",
-                "function": {
-                    "name": data["name"],
-                    "arguments": json.dumps(data.get("arguments", {}), ensure_ascii=False),
-                },
-            })
-        except (json.JSONDecodeError, KeyError):
+            if isinstance(data, dict) and "name" in data:
+                tool_calls.append({
+                    "id": f"call_{uuid.uuid4().hex[:8]}",
+                    "type": "function",
+                    "function": {
+                        "name": data["name"],
+                        "arguments": json.dumps(data.get("arguments", {}), ensure_ascii=False),
+                    },
+                })
+        except (json.JSONDecodeError, KeyError, TypeError):
             pass
     clean_parts.append(text[last_end:])
     clean = "".join(clean_parts).strip()
@@ -247,6 +264,8 @@ def google_contents_to_prompt(req: dict) -> tuple:
         role = content.get("role", "user")
         msg_parts = []
         for p in content.get("parts", []):
+            if not isinstance(p, dict):
+                continue
             if p.get("text"):
                 msg_parts.append(p["text"])
             elif p.get("inlineData"):
@@ -296,23 +315,23 @@ def parse_google_function_calls(text: str) -> tuple:
         for match in re.findall(pattern, clean, re.DOTALL):
             try:
                 data = json.loads(match.strip())
-                if "name" in data:
+                if isinstance(data, dict) and "name" in data:
                     function_calls.append({
                         "name": data["name"],
                         "args": data.get("args", data.get("arguments", {})),
                     })
-            except (json.JSONDecodeError, KeyError):
+            except (json.JSONDecodeError, KeyError, TypeError):
                 pass
         clean = re.sub(pattern, '', clean, flags=re.DOTALL).strip()
     if not function_calls and clean.strip().startswith("{"):
         try:
             data = json.loads(clean.strip())
-            if "name" in data and ("args" in data or "arguments" in data):
+            if isinstance(data, dict) and "name" in data and ("args" in data or "arguments" in data):
                 function_calls.append({
                     "name": data["name"],
                     "args": data.get("args", data.get("arguments", {})),
                 })
                 clean = ""
-        except (json.JSONDecodeError, KeyError):
+        except (json.JSONDecodeError, KeyError, TypeError):
             pass
     return clean, function_calls

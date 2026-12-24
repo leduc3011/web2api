@@ -10,8 +10,17 @@ from .config import CONFIG
 from .models import MODELS, resolve_model
 from .gemini import generate, generate_stream, load_cookie, log, start_cookie_rotator, stop_cookie_rotator
 from .tools import messages_to_prompt, parse_tool_calls, google_contents_to_prompt, parse_google_function_calls
-from .multimodal import detect_image_mime, fetch_image_bytes, upload_image, upload_images, optimize_image_for_upload
+from .multimodal import upload_images
 from . import __version__
+
+MAX_REQUEST_BODY_BYTES = 50 * 1024 * 1024
+
+
+class _RequestBodyError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
 
 
 def _usage(prompt: str, text: str, as_io: bool = False) -> dict:
@@ -20,28 +29,6 @@ def _usage(prompt: str, text: str, as_io: bool = False) -> dict:
     if as_io:
         return {"input_tokens": p, "output_tokens": c, "total_tokens": p + c}
     return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c}
-
-
-def _upload_images(images: list) -> list:
-    """Upload images and return list of file references. Returns None if no images."""
-    if not images:
-        return None
-    file_refs = []
-    for item in images:
-        if not (isinstance(item, tuple) and len(item) == 2):
-            continue
-        data, mime = item
-        if isinstance(data, str):
-            data = fetch_image_bytes(data)
-            mime = mime or "image/png"
-        if not data:
-            raise RuntimeError("image fetch failed")
-        data, mime = optimize_image_for_upload(data)
-        try:
-            file_refs.append(upload_image(data, "image.png", mime or "image/png"))
-        except Exception as e:
-            raise RuntimeError(f"image upload failed: {e}") from e
-    return file_refs if file_refs else None
 
 
 class GeminiHandler(BaseHTTPRequestHandler):
@@ -81,6 +68,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
         transfer_encoding = self.headers.get("Transfer-Encoding", "")
         if "chunked" in transfer_encoding.lower():
             chunks = []
+            total = 0
             while True:
                 size_line = self.rfile.readline()
                 if not size_line:
@@ -89,18 +77,33 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 try:
                     size = int(size_text, 16)
                 except ValueError:
-                    raise ValueError("invalid chunked request body")
+                    raise _RequestBodyError(400, "invalid chunked request body")
+                if size < 0:
+                    raise _RequestBodyError(400, "invalid chunked request body")
                 if size == 0:
                     while True:
                         trailer = self.rfile.readline()
                         if trailer in (b"\r\n", b"\n", b""):
                             break
                     break
+                total += size
+                if total > MAX_REQUEST_BODY_BYTES:
+                    raise _RequestBodyError(413, "request body too large")
                 chunks.append(self.rfile.read(size))
                 self.rfile.read(2)
             return b"".join(chunks)
 
-        length = int(self.headers.get("Content-Length", 0))
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            return b""
+        try:
+            length = int(raw_length)
+        except ValueError:
+            raise _RequestBodyError(400, "invalid Content-Length header")
+        if length < 0:
+            raise _RequestBodyError(400, "invalid Content-Length header")
+        if length > MAX_REQUEST_BODY_BYTES:
+            raise _RequestBodyError(413, "request body too large")
         return self.rfile.read(length) if length else b""
 
     def _authorized(self):
@@ -123,14 +126,17 @@ class GeminiHandler(BaseHTTPRequestHandler):
         return False
 
     def do_OPTIONS(self):
-        self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "*")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.flush()
-        self.close_connection = True
+        try:
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "*")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.flush()
+            self.close_connection = True
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
 
     def do_GET(self):
         try:
@@ -183,15 +189,15 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 self._handle_google_generate(body, stream=False)
             else:
                 self.send_json({"error": "not found"}, 404)
+        except _RequestBodyError as e:
+            self.send_json({"error": {"message": e.message}}, e.status)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
         except Exception as e:
-            if isinstance(e, (ConnectionAbortedError, BrokenPipeError, ConnectionResetError)):
-                return
             log(f"POST error: {e}")
             try:
                 self.send_json({"error": {"message": str(e)}}, 500)
-            except:
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                 pass
 
     # ─── /v1/chat/completions ─────────────────────────────────────────────────
@@ -217,12 +223,18 @@ class GeminiHandler(BaseHTTPRequestHandler):
         stream = req.get("stream", False)
         cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         try:
-            file_refs = _upload_images(images)
+            file_refs = upload_images(images)
         except RuntimeError as e:
             self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
             return
 
         if stream and (not tools or tool_choice == "none"):
+            try:
+                stream_iter = iter(generate_stream(prompt, model_id, think_mode, file_refs, extra_fields))
+                first_delta = next(stream_iter, None)
+            except Exception as e:
+                self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+                return
             try:
                 self._start_sse()
                 first_chunk = {
@@ -237,8 +249,12 @@ class GeminiHandler(BaseHTTPRequestHandler):
                     }],
                 }
                 self.wfile.write(f"data: {json.dumps(first_chunk)}\n\n".encode())
+                if first_delta is not None:
+                    chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
+                             "model": model_name, "choices": [{"index": 0, "delta": {"content": first_delta}, "finish_reason": None}]}
+                    self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
                 self.wfile.flush()
-                for delta in generate_stream(prompt, model_id, think_mode, file_refs, extra_fields):
+                for delta in stream_iter:
                     chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
                              "model": model_name, "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}]}
                     self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
@@ -248,7 +264,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 self.wfile.write(f"data: {json.dumps(end)}\n\n".encode())
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
             except Exception as e:
                 log(f"Stream error: {e}")
@@ -346,7 +362,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            file_refs = _upload_images(images)
+            file_refs = upload_images(images)
             text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
         except Exception as e:
             self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
@@ -526,7 +542,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            file_refs = _upload_images(images)
+            file_refs = upload_images(images)
         except RuntimeError as e:
             self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
             return
@@ -534,9 +550,23 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
         if stream and not has_tools:
             try:
+                stream_iter = iter(generate_stream(prompt, model_id, think_mode, file_refs, extra_fields))
+                first_delta = next(stream_iter, None)
+            except Exception as e:
+                self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+                return
+            try:
                 self._start_sse()
                 full_text = ""
-                for delta in generate_stream(prompt, model_id, think_mode, file_refs, extra_fields):
+                if first_delta:
+                    full_text += first_delta
+                    chunk_obj = {
+                        "candidates": [{"content": {"parts": [{"text": first_delta}], "role": "model"}, "index": 0}],
+                        "modelVersion": model_name,
+                    }
+                    self.wfile.write(f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n".encode())
+                    self.wfile.flush()
+                for delta in stream_iter:
                     if not delta:
                         continue
                     full_text += delta
@@ -557,7 +587,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 }
                 self.wfile.write(f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\n".encode())
                 self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
             except Exception as e:
                 log(f"Google stream error: {e}")

@@ -1,19 +1,22 @@
 """Gemini StreamGenerate protocol implementation with httpx streaming and cookie rotation."""
-import json
-import time
-import uuid
-import re
-import urllib.request
-import urllib.parse
-import urllib.error
-import ssl
-import os
-import hashlib
-import threading
-import random
-import gzip
+from __future__ import annotations
 
-from . import networking
+import gzip
+import hashlib
+import json
+import os
+import random
+import re
+import ssl
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+from . import networking  # noqa: F401 - applies IPv4-first DNS preference on import
 
 try:
     import httpx
@@ -34,19 +37,66 @@ COOKIE_3PSIDRTS = "__Secure-3PSIDRTS"
 ENDPOINT_ROTATE_COOKIES = "https://accounts.google.com/RotateCookies"
 ROTATE_COOKIES_DATA = '[000,"-0000000000000000000"]'
 
+DEFAULT_PUSH_ID = "feeds/mcudyrk2a4khkz"
+DEFAULT_PCTX = "CgcSBWjK7pYx"
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+)
+
+_CODE_EXEC_RE = re.compile(
+    r"```(?:python|javascript|text)\?code_(?:reference|stdout)&code_event_index=\d+\n.*?```\n?",
+    re.DOTALL,
+)
+_CARD_URL_RE = re.compile(
+    r"(?:!?\[[^\]]*\]\(https?://(?:[a-zA-Z0-9_-]+\.)?googleusercontent\.com/"
+    r"(?:card_content|generated_image|image_generation)[^\)]*\)"
+    r"|\[?https?://(?:[a-zA-Z0-9_-]+\.)?googleusercontent\.com/"
+    r"(?:card_content|generated_image|image_generation)[^\]\s]*\]?)\n?"
+)
+_UNCLOSED_CODE_EXEC_RE = re.compile(
+    r"```(?:python|javascript|text)\?code_(?:reference|stdout)&code_event_index=\d+\n(?:(?!```).)*$",
+    re.DOTALL,
+)
+_UNCLOSED_CARD_URL_RE = re.compile(
+    r"(?:!?\[[^\]]*\]\()?https?://(?:[a-zA-Z0-9_-]+\.)?googleusercontent\.com/"
+    r"(?:card_content|generated_image|image_generation)[^\s\)]*$"
+)
+_BARD_ERR_RE = re.compile(r"BardErrorInfo\s*\[(\d+)\]")
+_SNLM0E_RE = re.compile(r'"SNlM0e"\s*:\s*"([^"]+)"')
+_CFB2H_RE = re.compile(r'"cfb2h"\s*:\s*"([^"]+)"')
+_PUSH_ID_RE = re.compile(r'"qKIAYe"\s*:\s*"([^"]+)"')
+_PCTX_RE = re.compile(r'"Ylro7b"\s*:\s*"([^"]+)"')
+_AT_RE = re.compile(r'"thykhd"\s*:\s*"([^"]+)"')
+
+_ORIGIN_BOUND_COOKIES = frozenset({"LSID", "__Host-1PLSID", "__Host-3PLSID", "OSID", "__Secure-OSID"})
+
 _ssl_ctx = None
-_cookie_cache = {"str": "", "sapisid": None, "mtime": 0, "base_1psid": None, "base_3psid": None, "last_rotated": 0.0}
+_cookie_cache = {
+    "str": "",
+    "sapisid": None,
+    "mtime": 0,
+    "base_1psid": None,
+    "base_3psid": None,
+    "last_rotated": 0.0,
+}
 _httpx_client = None
+_httpx_client_cfg = None
+_cookie_lock = threading.RLock()
 _rotation_lock = threading.Lock()
+_refresh_lock = threading.Lock()
+_client_lock = threading.Lock()
+_log_lock = threading.Lock()
 _last_rotation_time = 0.0
+_last_refresh_time = 0.0
 _global_rotator = None
 
 
 def log(msg: str):
     if CONFIG["log_requests"]:
-        import sys
-        sys.stderr.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
-        sys.stderr.flush()
+        with _log_lock:
+            sys.stderr.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
+            sys.stderr.flush()
 
 
 def _get_ssl_ctx():
@@ -57,12 +107,96 @@ def _get_ssl_ctx():
 
 
 def _get_httpx_client():
-    global _httpx_client
-    if _httpx_client is None and HAS_HTTPX:
-        proxy = CONFIG.get("proxy")
-        transport = httpx.HTTPTransport(proxy=proxy) if proxy else None
-        _httpx_client = httpx.Client(transport=transport, timeout=CONFIG["request_timeout_sec"], verify=True)
+    global _httpx_client, _httpx_client_cfg
+    if not HAS_HTTPX:
+        return None
+    proxy = CONFIG.get("proxy")
+    timeout = CONFIG["request_timeout_sec"]
+    cfg_key = (proxy, timeout)
+    if _httpx_client is None or _httpx_client_cfg != cfg_key:
+        with _client_lock:
+            if _httpx_client is None or _httpx_client_cfg != cfg_key:
+                transport = httpx.HTTPTransport(proxy=proxy) if proxy else None
+                _httpx_client = httpx.Client(transport=transport, timeout=timeout, verify=True)
+                _httpx_client_cfg = cfg_key
     return _httpx_client
+
+
+def urlopen_with_proxy(req: urllib.request.Request, timeout: float):
+    """Open a urllib request using the configured SSL context and optional proxy."""
+    ctx = _get_ssl_ctx()
+    proxy = CONFIG.get("proxy")
+    if proxy:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
+            urllib.request.HTTPSHandler(context=ctx),
+        )
+        return opener.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, context=ctx, timeout=timeout)
+
+
+def decompress_response(raw_content: bytes, content_encoding: str | None) -> str:
+    """Decode an HTTP response body, decompressing gzip if needed."""
+    if content_encoding and content_encoding.lower() == "gzip":
+        try:
+            raw_content = gzip.decompress(raw_content)
+        except Exception:
+            pass
+    return raw_content.decode("utf-8", errors="replace")
+
+
+def _resolve_cookie_path(update_config: bool = False) -> str | None:
+    """Resolve configured cookie_file path, checking repo root for relative paths."""
+    cookie_file = CONFIG.get("cookie_file")
+    if not cookie_file:
+        return None
+    if not os.path.isabs(cookie_file) and not os.path.exists(cookie_file):
+        alt = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), cookie_file)
+        if os.path.exists(alt):
+            if update_config:
+                CONFIG["cookie_file"] = alt
+            return alt
+    return cookie_file
+
+
+def _atomic_write_text(path: str, content: str) -> None:
+    """Atomically write UTF-8 text to path using a thread-unique temp file."""
+    parent_dir = os.path.dirname(os.path.abspath(path))
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def update_cookie_metadata(updates: dict) -> bool:
+    """Safely merge metadata fields into a JSON cookie file and refresh cache mtime."""
+    if not updates:
+        return False
+    with _cookie_lock:
+        cookie_file = _resolve_cookie_path()
+        if not cookie_file or not os.path.exists(cookie_file):
+            return False
+        try:
+            with open(cookie_file, "r", encoding="utf-8") as f:
+                cdata = json.load(f)
+            if not isinstance(cdata, dict):
+                return False
+            cdata.update(updates)
+            _atomic_write_text(cookie_file, json.dumps(cdata, indent=2, ensure_ascii=False) + "\n")
+            _cookie_cache["mtime"] = os.path.getmtime(cookie_file)
+            return True
+        except Exception as e:
+            log(f"Failed to update cookie metadata in {cookie_file}: {e}")
+            return False
 
 
 def parse_cookie_string(cookie_str: str) -> dict:
@@ -86,8 +220,7 @@ def format_cookie_string(cookies: dict) -> str:
 
 def extract_cookie_value(cookie_str: str, name: str) -> str | None:
     """Extract a single cookie value from a cookie string."""
-    cookies = parse_cookie_string(cookie_str)
-    return cookies.get(name)
+    return parse_cookie_string(cookie_str).get(name)
 
 
 def parse_set_cookie_headers(set_cookie_headers: list) -> dict:
@@ -108,12 +241,13 @@ def parse_set_cookie_headers(set_cookie_headers: list) -> dict:
 def sanitize_cookie(cookie_str: str) -> str:
     """Filter out origin-bound cookies from non-Gemini domains (e.g. Chrome Web Store LSID/OSID)
     that cause Google to reject StreamGenerate requests with 401 Unauthorized."""
-    pairs = [p.strip() for p in cookie_str.split(";") if "=" in p]
     filtered = []
-    for pair in pairs:
+    for pair in cookie_str.split(";"):
+        if "=" not in pair:
+            continue
         name, val = pair.split("=", 1)
         name_clean = name.strip()
-        if name_clean in ("LSID", "__Host-1PLSID", "__Host-3PLSID", "OSID", "__Secure-OSID"):
+        if name_clean in _ORIGIN_BOUND_COOKIES:
             continue
         filtered.append(f"{name_clean}={val.strip()}")
     return "; ".join(filtered)
@@ -126,71 +260,53 @@ def save_cookie_file(cookie_str: str, extra_data: dict = None) -> bool:
     sapisid = cookies.get("SAPISID")
     now = time.time()
 
-    _cookie_cache["str"] = cookie_str
-    if sapisid:
-        _cookie_cache["sapisid"] = sapisid
-    if cookies.get(COOKIE_1PSID) and not _cookie_cache.get("base_1psid"):
-        _cookie_cache["base_1psid"] = cookies[COOKIE_1PSID]
-    if cookies.get("__Secure-3PSID") and not _cookie_cache.get("base_3psid"):
-        _cookie_cache["base_3psid"] = cookies["__Secure-3PSID"]
-    _cookie_cache["last_rotated"] = now
+    with _cookie_lock:
+        _cookie_cache["str"] = cookie_str
+        if sapisid:
+            _cookie_cache["sapisid"] = sapisid
+        if cookies.get(COOKIE_1PSID) and not _cookie_cache.get("base_1psid"):
+            _cookie_cache["base_1psid"] = cookies[COOKIE_1PSID]
+        if cookies.get("__Secure-3PSID") and not _cookie_cache.get("base_3psid"):
+            _cookie_cache["base_3psid"] = cookies["__Secure-3PSID"]
+        _cookie_cache["last_rotated"] = now
 
-    cookie_file = CONFIG.get("cookie_file")
-    if not cookie_file:
-        return True
+        resolved_path = _resolve_cookie_path()
+        if not resolved_path:
+            return True
 
-    resolved_path = cookie_file
-    if not os.path.isabs(resolved_path) and not os.path.exists(resolved_path):
-        alt = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), resolved_path)
-        if os.path.exists(alt):
-            resolved_path = alt
+        try:
+            is_json = False
+            data = {}
+            if os.path.exists(resolved_path):
+                with open(resolved_path, "r", encoding="utf-8") as f:
+                    content = f.read().strip()
+                if content.startswith("{"):
+                    try:
+                        parsed = json.loads(content)
+                        if isinstance(parsed, dict):
+                            data = parsed
+                            is_json = True
+                    except Exception:
+                        is_json = False
+            elif resolved_path.endswith(".json"):
+                is_json = True
 
-    tmp_path = f"{resolved_path}.tmp.{os.getpid()}"
-    try:
-        is_json = False
-        data = {}
-        if os.path.exists(resolved_path):
-            with open(resolved_path, "r", encoding="utf-8") as f:
-                content = f.read().strip()
-            if content.startswith("{"):
-                try:
-                    data = json.loads(content)
-                    is_json = True
-                except Exception:
-                    is_json = False
-        elif resolved_path.endswith(".json"):
-            is_json = True
+            if is_json:
+                data["cookie"] = cookie_str
+                data["last_rotated"] = int(now)
+                if sapisid:
+                    data["sapisid"] = sapisid
+                if extra_data:
+                    data.update(extra_data)
+                _atomic_write_text(resolved_path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+            else:
+                _atomic_write_text(resolved_path, cookie_str)
 
-        parent_dir = os.path.dirname(os.path.abspath(resolved_path))
-        if parent_dir:
-            os.makedirs(parent_dir, exist_ok=True)
-
-        if is_json:
-            data["cookie"] = cookie_str
-            data["last_rotated"] = int(now)
-            if sapisid:
-                data["sapisid"] = sapisid
-            if extra_data:
-                data.update(extra_data)
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
-                f.write("\n")
-        else:
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                f.write(cookie_str)
-
-        os.replace(tmp_path, resolved_path)
-        _cookie_cache["mtime"] = os.path.getmtime(resolved_path)
-        return True
-    except Exception as e:
-        log(f"Failed to save cookie file to {resolved_path}: {e}")
-        return False
-    finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+            _cookie_cache["mtime"] = os.path.getmtime(resolved_path)
+            return True
+        except Exception as e:
+            log(f"Failed to save cookie file to {resolved_path}: {e}")
+            return False
 
 
 def rotate_1psidts(force: bool = False) -> str | None:
@@ -206,18 +322,18 @@ def rotate_1psidts(force: bool = False) -> str | None:
             return None
 
         cookies = parse_cookie_string(cookie_str)
-        base_psid = _cookie_cache.get("base_1psid") or cookies.get(COOKIE_1PSID)
-        base_3psid = _cookie_cache.get("base_3psid") or cookies.get("__Secure-3PSID")
-        if not base_psid:
-            log("Cookie rotation skipped: __Secure-1PSID not found.")
-            return None
-
-        _cookie_cache["base_1psid"] = base_psid
-        if base_3psid:
-            _cookie_cache["base_3psid"] = base_3psid
+        with _cookie_lock:
+            base_psid = _cookie_cache.get("base_1psid") or cookies.get(COOKIE_1PSID)
+            base_3psid = _cookie_cache.get("base_3psid") or cookies.get("__Secure-3PSID")
+            if not base_psid:
+                log("Cookie rotation skipped: __Secure-1PSID not found.")
+                return None
+            _cookie_cache["base_1psid"] = base_psid
+            if base_3psid:
+                _cookie_cache["base_3psid"] = base_3psid
+            effective_last_rot = max(_last_rotation_time, _cookie_cache.get("last_rotated", 0.0))
 
         now = time.time()
-        effective_last_rot = max(_last_rotation_time, _cookie_cache.get("last_rotated", 0.0))
         if not force and effective_last_rot and (now - effective_last_rot < 60):
             log("Cookie rotation skipped: last rotated < 60s ago.")
             return cookies.get(COOKIE_1PSIDTS)
@@ -228,7 +344,7 @@ def rotate_1psidts(force: bool = False) -> str | None:
         req_headers = {
             "Content-Type": "application/json",
             "Origin": "https://accounts.google.com",
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "User-Agent": USER_AGENT,
             "Cookie": cookie_str,
         }
         proxy = CONFIG.get("proxy")
@@ -248,27 +364,25 @@ def rotate_1psidts(force: bool = False) -> str | None:
                     set_cookie_headers = resp.headers.get_list("set-cookie")
                     resp_cookies = resp.cookies
             else:
-                ctx = _get_ssl_ctx()
                 req = urllib.request.Request(
                     ENDPOINT_ROTATE_COOKIES,
                     data=ROTATE_COOKIES_DATA.encode("utf-8"),
                     headers=req_headers,
                     method="POST",
                 )
-                if proxy:
-                    opener = urllib.request.build_opener(
-                        urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
-                        urllib.request.HTTPSHandler(context=ctx),
-                    )
-                    resp = opener.open(req, timeout=timeout)
-                else:
-                    resp = urllib.request.urlopen(req, context=ctx, timeout=timeout)
-                set_cookie_headers = resp.headers.get_all("Set-Cookie") or []
+                resp = urlopen_with_proxy(req, timeout=timeout)
+                try:
+                    set_cookie_headers = resp.headers.get_all("Set-Cookie") or []
+                finally:
+                    resp.close()
         except urllib.error.HTTPError as e:
-            if e.code == 401:
-                log("RotateCookies 401 Unauthorized: __Secure-1PSID is invalid or expired.")
-                return None
-            log(f"RotateCookies HTTP error: {e}")
+            try:
+                if e.code == 401:
+                    log("RotateCookies 401 Unauthorized: __Secure-1PSID is invalid or expired.")
+                else:
+                    log(f"RotateCookies HTTP error: {e}")
+            finally:
+                e.close()
             return None
         except Exception as e:
             log(f"RotateCookies request failed: {e}")
@@ -330,19 +444,20 @@ def is_cookie_expiring(max_age_sec: float = None) -> bool:
     if COOKIE_1PSIDTS not in cookies:
         return True
 
-    last_rot = max(_cookie_cache.get("last_rotated", 0.0), _last_rotation_time)
-    if not last_rot:
-        cookie_file = CONFIG.get("cookie_file")
-        if cookie_file and os.path.exists(cookie_file):
-            try:
-                with open(cookie_file, "r", encoding="utf-8") as f:
-                    cdata = json.load(f)
-                if isinstance(cdata, dict) and "last_rotated" in cdata:
-                    last_rot = float(cdata["last_rotated"])
-            except Exception:
-                pass
-            if not last_rot:
-                last_rot = os.path.getmtime(cookie_file)
+    with _cookie_lock:
+        last_rot = max(_cookie_cache.get("last_rotated", 0.0), _last_rotation_time)
+        if not last_rot:
+            cookie_file = _resolve_cookie_path()
+            if cookie_file and os.path.exists(cookie_file):
+                try:
+                    with open(cookie_file, "r", encoding="utf-8") as f:
+                        cdata = json.load(f)
+                    if isinstance(cdata, dict) and "last_rotated" in cdata:
+                        last_rot = float(cdata["last_rotated"])
+                except Exception:
+                    pass
+                if not last_rot:
+                    last_rot = os.path.getmtime(cookie_file)
 
     if not last_rot:
         return True
@@ -404,149 +519,153 @@ def stop_cookie_rotator() -> None:
         _global_rotator = None
 
 
+def fetch_gemini_page_tokens(include_defaults: bool = False) -> dict:
+    """Fetch WIZ_global_data tokens (XSRF, build label, push_id, pctx, at) from Gemini /app."""
+    cookie_str, _ = load_cookie()
+    account_prefix = _account_prefix()
+    url = f"https://gemini.google.com{account_prefix}/app"
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Encoding": "gzip, deflate",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://gemini.google.com/",
+    }
+    if account_prefix:
+        headers["X-Goog-AuthUser"] = str(CONFIG["auth_user"])
+    if cookie_str:
+        headers["Cookie"] = cookie_str
+
+    req = urllib.request.Request(url, headers=headers)
+    resp = urlopen_with_proxy(req, timeout=15)
+    try:
+        final_url = resp.geturl() if hasattr(resp, "geturl") else url
+        raw_content = resp.read()
+        html = decompress_response(raw_content, resp.headers.get("Content-Encoding"))
+    finally:
+        resp.close()
+
+    if isinstance(final_url, str) and urllib.parse.urlparse(final_url).hostname not in (None, "gemini.google.com"):
+        log(f"Gemini page redirected to non-Gemini host ({final_url[:80]}); cookies may be expired.")
+        return {}
+
+    tokens = {}
+    for key, pattern in (
+        ("xsrf_token", _SNLM0E_RE),
+        ("gemini_bl", _CFB2H_RE),
+        ("push_id", _PUSH_ID_RE),
+        ("pctx", _PCTX_RE),
+        ("at", _AT_RE),
+    ):
+        m = pattern.search(html)
+        if m and m.group(1):
+            tokens[key] = m.group(1)
+    if include_defaults:
+        tokens.setdefault("push_id", DEFAULT_PUSH_ID)
+        tokens.setdefault("pctx", DEFAULT_PCTX)
+    return tokens
+
+
 def refresh_gemini_tokens(force: bool = False) -> bool:
     """Fetch fresh SNlM0e (xsrf_token) and cfb2h (gemini_bl) directly from gemini.google.com/app."""
-    cookie_str, _ = load_cookie()
-    if not cookie_str:
-        return False
-    try:
-        account_prefix = _account_prefix()
-        url = f"https://gemini.google.com{account_prefix}/app"
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            "Cookie": cookie_str,
-            "Accept-Encoding": "gzip, deflate",
-        }
-        if account_prefix:
-            headers["X-Goog-AuthUser"] = str(CONFIG["auth_user"])
-        req = urllib.request.Request(url, headers=headers)
-        ctx = _get_ssl_ctx()
-        proxy = CONFIG.get("proxy")
-        if proxy:
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
-                urllib.request.HTTPSHandler(context=ctx)
-            )
-            resp = opener.open(req, timeout=15)
-        else:
-            resp = urllib.request.urlopen(req, context=ctx, timeout=15)
-        raw_content = resp.read()
-        if resp.headers.get("Content-Encoding") == "gzip":
-            try:
-                html = gzip.decompress(raw_content).decode("utf-8", errors="replace")
-            except Exception:
-                html = raw_content.decode("utf-8", errors="replace")
-        else:
-            html = raw_content.decode("utf-8", errors="replace")
+    global _last_refresh_time
+    with _refresh_lock:
+        if not force and CONFIG.get("xsrf_token") and (time.time() - _last_refresh_time < 10.0):
+            return True
+        cookie_str, _ = load_cookie()
+        if not cookie_str:
+            return False
+        try:
+            tokens = fetch_gemini_page_tokens(include_defaults=False)
+            if not tokens:
+                return False
+            bl_cand = tokens.get("gemini_bl")
+            if bl_cand and not any(sig in bl_cand.lower() for sig in ("bard", "gemini")):
+                log(
+                    f"Ignoring non-Gemini page response (BL={bl_cand}); "
+                    "cookies appear expired — please re-export gemini-auth.json."
+                )
+                return False
 
-        m_sn = re.search(r'"SNlM0e":\s*"([^"]+)"', html)
-        m_bl = re.search(r'"cfb2h":\s*"([^"]+)"', html)
-        m_push = re.search(r'"qKIAYe":"([^"]+)"', html)
-        m_pctx = re.search(r'"Ylro7b":"([^"]+)"', html)
-        m_at = re.search(r'"thykhd":"([^"]+)"', html)
-
-        page_toks = {}
-        if m_push:
-            page_toks["push_id"] = m_push.group(1)
-        if m_pctx:
-            page_toks["pctx"] = m_pctx.group(1)
-        if m_at:
-            page_toks["at"] = m_at.group(1)
-        if page_toks:
-            try:
-                from .multimodal import set_cached_page_tokens
-                set_cached_page_tokens(page_toks)
-            except Exception:
-                pass
-
-        updated = False
-        if m_sn and m_sn.group(1):
-            CONFIG["xsrf_token"] = m_sn.group(1)
-            updated = True
-        if m_bl and m_bl.group(1):
-            bl_cand = m_bl.group(1)
-            if any(sig in bl_cand.lower() for sig in ("bard", "gemini")):
-                CONFIG["gemini_bl"] = bl_cand
-                updated = True
-            else:
-                log(f"Ignoring non-Gemini BL candidate from page: {bl_cand}")
-        if updated:
-            log(f"Auto-refreshed tokens from Gemini Web: XSRF={CONFIG.get('xsrf_token', '')[:15]}..., BL={CONFIG.get('gemini_bl')}")
-            cookie_file = CONFIG.get("cookie_file")
-            if cookie_file and os.path.exists(cookie_file):
+            page_toks = {k: tokens[k] for k in ("push_id", "pctx", "at") if k in tokens}
+            if page_toks:
                 try:
-                    with open(cookie_file, "r", encoding="utf-8") as f:
-                        cdata = json.load(f)
-                    if isinstance(cdata, dict):
-                        if CONFIG.get("xsrf_token"):
-                            cdata["xsrf_token"] = CONFIG["xsrf_token"]
-                        if CONFIG.get("gemini_bl"):
-                            cdata["gemini_bl"] = CONFIG["gemini_bl"]
-                        if page_toks:
-                            cdata["page_tokens"] = page_toks
-                        tmp = f"{cookie_file}.tmp.{os.getpid()}"
-                        with open(tmp, "w", encoding="utf-8") as f:
-                            json.dump(cdata, f, indent=2, ensure_ascii=False)
-                        os.replace(tmp, cookie_file)
+                    from .multimodal import set_cached_page_tokens
+                    set_cached_page_tokens(page_toks)
                 except Exception:
                     pass
-        return updated
-    except Exception as e:
-        log(f"Failed to auto-refresh Gemini tokens: {e}")
-        return False
+
+            updated = False
+            meta_updates = {}
+            if tokens.get("xsrf_token"):
+                CONFIG["xsrf_token"] = tokens["xsrf_token"]
+                meta_updates["xsrf_token"] = tokens["xsrf_token"]
+                updated = True
+            if bl_cand:
+                CONFIG["gemini_bl"] = bl_cand
+                meta_updates["gemini_bl"] = bl_cand
+                updated = True
+            if page_toks:
+                meta_updates["page_tokens"] = page_toks
+
+            if updated:
+                _last_refresh_time = time.time()
+                log(
+                    f"Auto-refreshed tokens from Gemini Web: "
+                    f"XSRF={CONFIG.get('xsrf_token', '')[:15]}..., BL={CONFIG.get('gemini_bl')}"
+                )
+                update_cookie_metadata(meta_updates)
+            return updated
+        except Exception as e:
+            log(f"Failed to auto-refresh Gemini tokens: {e}")
+            return False
 
 
 def load_cookie() -> tuple:
     """Load cookie from file with mtime-based caching."""
-    cookie_file = CONFIG.get("cookie_file")
-    if not cookie_file:
-        return _cookie_cache["str"], _cookie_cache["sapisid"]
-    if not os.path.isabs(cookie_file) and not os.path.exists(cookie_file):
-        alt = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), cookie_file)
-        if os.path.exists(alt):
-            cookie_file = alt
-            CONFIG["cookie_file"] = alt
-    if not os.path.exists(cookie_file):
-        return _cookie_cache["str"], _cookie_cache["sapisid"]
-    try:
-        mtime = os.path.getmtime(cookie_file)
-        if mtime == _cookie_cache["mtime"] and _cookie_cache["str"]:
+    with _cookie_lock:
+        cookie_file = _resolve_cookie_path(update_config=True)
+        if not cookie_file or not os.path.exists(cookie_file):
             return _cookie_cache["str"], _cookie_cache["sapisid"]
-        with open(cookie_file, "r", encoding="utf-8") as f:
-            content = f.read().strip()
-        last_rot = 0.0
-        if content.startswith("{"):
-            data = json.loads(content)
-            cookie_str = data.get("cookie", "")
-            sapisid = data.get("sapisid", "")
-            last_rot = float(data.get("last_rotated", 0.0))
-            if data.get("xsrf_token"):
-                CONFIG["xsrf_token"] = data["xsrf_token"]
-            if data.get("gemini_bl"):
-                CONFIG["gemini_bl"] = data["gemini_bl"]
-            if data.get("auth_user") is not None:
-                CONFIG["auth_user"] = data["auth_user"]
-        else:
-            cookie_str = content
-            pairs = parse_cookie_string(cookie_str)
-            sapisid = pairs.get("SAPISID", "")
+        try:
+            mtime = os.path.getmtime(cookie_file)
+            if mtime == _cookie_cache["mtime"] and _cookie_cache["str"]:
+                return _cookie_cache["str"], _cookie_cache["sapisid"]
+            with open(cookie_file, "r", encoding="utf-8") as f:
+                content = f.read().strip()
+            last_rot = 0.0
+            if content.startswith("{"):
+                data = json.loads(content)
+                cookie_str = data.get("cookie", "")
+                sapisid = data.get("sapisid", "")
+                last_rot = float(data.get("last_rotated", 0.0))
+                if data.get("xsrf_token"):
+                    CONFIG["xsrf_token"] = data["xsrf_token"]
+                if data.get("gemini_bl"):
+                    CONFIG["gemini_bl"] = data["gemini_bl"]
+                if data.get("auth_user") is not None:
+                    CONFIG["auth_user"] = data["auth_user"]
+            else:
+                cookie_str = content
+                pairs = parse_cookie_string(cookie_str)
+                sapisid = pairs.get("SAPISID", "")
 
-        cookie_str = sanitize_cookie(cookie_str)
-        pairs = parse_cookie_string(cookie_str)
-        base_psid = pairs.get(COOKIE_1PSID)
-        base_3psid = pairs.get("__Secure-3PSID")
-        _cookie_cache.update({
-            "str": cookie_str,
-            "sapisid": sapisid or pairs.get("SAPISID"),
-            "mtime": mtime,
-            "base_1psid": base_psid or _cookie_cache.get("base_1psid"),
-            "base_3psid": base_3psid or _cookie_cache.get("base_3psid"),
-            "last_rotated": last_rot or _cookie_cache.get("last_rotated", 0.0),
-        })
-        return cookie_str, _cookie_cache["sapisid"]
-    except Exception as e:
-        log(f"Cookie load error: {e}")
-        return _cookie_cache["str"], _cookie_cache["sapisid"]
+            cookie_str = sanitize_cookie(cookie_str)
+            pairs = parse_cookie_string(cookie_str)
+            base_psid = pairs.get(COOKIE_1PSID)
+            base_3psid = pairs.get("__Secure-3PSID")
+            _cookie_cache.update({
+                "str": cookie_str,
+                "sapisid": sapisid or pairs.get("SAPISID"),
+                "mtime": mtime,
+                "base_1psid": base_psid or _cookie_cache.get("base_1psid"),
+                "base_3psid": base_3psid or _cookie_cache.get("base_3psid"),
+                "last_rotated": last_rot or _cookie_cache.get("last_rotated", 0.0),
+            })
+            return cookie_str, _cookie_cache["sapisid"]
+        except Exception as e:
+            log(f"Cookie load error: {e}")
+            return _cookie_cache["str"], _cookie_cache["sapisid"]
 
 
 def make_sapisidhash(sapisid: str) -> str:
@@ -570,7 +689,7 @@ def _build_headers() -> dict:
         "Origin": "https://gemini.google.com",
         "Referer": f"https://gemini.google.com{account_prefix}/app",
         "X-Same-Domain": "1",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "User-Agent": USER_AGENT,
     }
     if account_prefix:
         headers["X-Goog-AuthUser"] = str(CONFIG["auth_user"])
@@ -590,7 +709,13 @@ def _apply_chat_persistence_flags(inner: list) -> None:
         inner[41] = [2]
 
 
-def _build_payload(prompt: str, model_id: int, think_mode: int, file_refs: list = None, extra_fields: dict = None) -> str:
+def _build_payload(
+    prompt: str,
+    model_id: int,
+    think_mode: int,
+    file_refs: list = None,
+    extra_fields: dict = None,
+) -> str:
     inner = [None] * 102
     if file_refs:
         refs = [[[ref, 1, None, None]] for ref in file_refs]
@@ -616,8 +741,8 @@ def _build_payload(prompt: str, model_id: int, think_mode: int, file_refs: list 
     if extra_fields:
         for k, v in extra_fields.items():
             inner[k] = v
-    outer = [None, json.dumps(inner)]
-    params = {"f.req": json.dumps(outer)}
+    outer = [None, json.dumps(inner, separators=(",", ":"))]
+    params = {"f.req": json.dumps(outer, separators=(",", ":"))}
     if CONFIG.get("xsrf_token"):
         params["at"] = CONFIG["xsrf_token"]
     return urllib.parse.urlencode(params)
@@ -634,132 +759,180 @@ def _get_url() -> str:
 
 
 def clean_text(text: str, strip: bool = True) -> str:
-    text = re.sub(
-        r'```(?:python|javascript|text)\?code_(?:reference|stdout)&code_event_index=\d+\n.*?```\n?',
-        '', text, flags=re.DOTALL
-    )
-    text = re.sub(
-        r'(?:!?\[[^\]]*\]\(https?://(?:[a-zA-Z0-9_-]+\.)?googleusercontent\.com/(?:card_content|generated_image|image_generation)[^\)]*\)'
-        r'|\[?https?://(?:[a-zA-Z0-9_-]+\.)?googleusercontent\.com/(?:card_content|generated_image|image_generation)[^\]\s]*\]?)\n?',
-        '', text
-    )
+    text = _CODE_EXEC_RE.sub("", text)
+    text = _CARD_URL_RE.sub("", text)
     return text.strip() if strip else text
 
 
-def _extract_texts_from_line(line: str) -> list:
-    """Parse a single wrb.fr line and return list of text strings found."""
-    if '"wrb.fr"' not in line or len(line) < 200:
-        return []
-    try:
-        arr = json.loads(line)
-        inner_str = arr[0][2]
-        if not inner_str or len(inner_str) < 50:
-            return []
-        inner = json.loads(inner_str)
-        if not (isinstance(inner, list) and len(inner) > 4 and inner[4]):
-            return []
-        texts = []
-        for part in inner[4]:
-            if isinstance(part, list) and len(part) > 1 and part[1] and isinstance(part[1], list):
-                for t in part[1]:
-                    if isinstance(t, str) and t:
-                        texts.append(t)
-        return texts
-    except (json.JSONDecodeError, IndexError, TypeError):
-        return []
+def _strip_incomplete_tail(text: str) -> str:
+    """Trim an unclosed internal code/URL block at the end of a streaming snapshot."""
+    text = _UNCLOSED_CODE_EXEC_RE.sub("", text)
+    text = _UNCLOSED_CARD_URL_RE.sub("", text)
+    return text
 
 
-def _is_turn_complete(line: str) -> bool:
-    """Detect if a wrb.fr line signifies the end of Gemini's response turn."""
+def _check_bard_error(text: str) -> None:
+    if "BardErrorInfo" in text:
+        bard_err = _BARD_ERR_RE.search(text)
+        if bard_err:
+            raise RuntimeError(f"Gemini upstream rejected request: BardErrorInfo [{bard_err.group(1)}]")
+
+
+def _parse_wrb_line(line: str) -> tuple[list[str], bool]:
+    """Parse a single wrb.fr line once, returning (texts, is_turn_complete)."""
     if '"wrb.fr"' not in line:
-        return False
-    # Fast check for completion marker in full response
-    if ',true,6,1,null,null,null,3]' in line:
-        return True
+        return [], False
+    is_complete = ",true,6,1,null,null,null,3]" in line
     try:
         arr = json.loads(line)
         inner_str = arr[0][2]
         if not inner_str:
-            return False
+            return [], is_complete
         inner = json.loads(inner_str)
-        if isinstance(inner, list):
-            # In Gemini Web, final response chunk has inner[14] is True
-            if len(inner) > 14 and inner[14] is True:
-                return True
-            if len(inner) > 63 and inner[63] == 3:
-                return True
-    except Exception:
-        pass
-    return False
+    except (json.JSONDecodeError, IndexError, TypeError):
+        return [], is_complete
+
+    if not isinstance(inner, list):
+        return [], is_complete
+
+    if not is_complete:
+        if len(inner) > 14 and inner[14] is True:
+            is_complete = True
+        elif len(inner) > 63 and inner[63] == 3:
+            is_complete = True
+
+    if len(line) < 200 or len(inner_str) < 50 or len(inner) <= 4 or not inner[4]:
+        return [], is_complete
+
+    texts = []
+    for part in inner[4]:
+        if isinstance(part, list) and len(part) > 1 and part[1] and isinstance(part[1], list):
+            for t in part[1]:
+                if isinstance(t, str) and t:
+                    texts.append(t)
+    return texts, is_complete
+
+
+def _extract_texts_from_line(line: str) -> list:
+    """Parse a single wrb.fr line and return list of text strings found."""
+    texts, _ = _parse_wrb_line(line)
+    return texts
+
+
+def _is_turn_complete(line: str) -> bool:
+    """Detect if a wrb.fr line signifies the end of Gemini's response turn."""
+    _, is_complete = _parse_wrb_line(line)
+    return is_complete
 
 
 def extract_response_text(raw: str) -> str:
     """Parse full response to get final text."""
-    bard_err = re.search(r'BardErrorInfo\s*\[(\d+)\]', raw)
-    if bard_err:
-        raise RuntimeError(f"Gemini upstream rejected request: BardErrorInfo [{bard_err.group(1)}]")
+    _check_bard_error(raw)
     last_text = ""
     for line in raw.split("\n"):
-        for t in _extract_texts_from_line(line):
+        texts, _ = _parse_wrb_line(line)
+        for t in texts:
             if len(t) > len(last_text):
                 last_text = t
     return clean_text(last_text)
 
 
-def generate(prompt: str, model_id: int, think_mode: int, file_refs: list = None, extra_fields: dict = None) -> str:
-    """Non-streaming generation with retry."""
-    load_cookie()  # Refresh tokens and bl FIRST
+def _ensure_tokens() -> None:
+    load_cookie()
     if not CONFIG.get("xsrf_token"):
         refresh_gemini_tokens()
-    body = _build_payload(prompt, model_id, think_mode, file_refs, extra_fields).encode()
+
+
+def _recover_from_status(status_code: int, stream: bool = False) -> bool:
+    """Attempt automatic recovery for auth/build-label HTTP errors."""
+    ctx = " on stream" if stream else ""
+    if status_code == 401:
+        log(f"Received 401 Unauthorized{ctx}. Auto-rotating cookies and refreshing tokens...")
+        rotated = rotate_1psidts(force=True)
+        refreshed = refresh_gemini_tokens(force=True)
+        return bool(rotated or refreshed)
+    if status_code == 405:
+        log(f"Received 405 Method Not Allowed{ctx}. Refreshing Gemini build label and tokens...")
+        return bool(refresh_gemini_tokens(force=True))
+    return False
+
+
+def generate(
+    prompt: str,
+    model_id: int,
+    think_mode: int,
+    file_refs: list = None,
+    extra_fields: dict = None,
+) -> str:
+    """Non-streaming generation with connection pooling (httpx) and retry."""
+    _ensure_tokens()
+    body = _build_payload(prompt, model_id, think_mode, file_refs, extra_fields)
     url = _get_url()
     headers = _build_headers()
-    ctx = _get_ssl_ctx()
-    proxy = CONFIG.get("proxy")
 
     last_err = None
     for attempt in range(CONFIG["retry_attempts"]):
         try:
-            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-            if proxy:
-                opener = urllib.request.build_opener(
-                    urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
-                    urllib.request.HTTPSHandler(context=ctx)
-                )
-                resp = opener.open(req, timeout=CONFIG["request_timeout_sec"])
-            else:
-                resp = urllib.request.urlopen(req, context=ctx, timeout=CONFIG["request_timeout_sec"])
+            if HAS_HTTPX:
+                client = _get_httpx_client()
+                with client.stream("POST", url, content=body, headers=headers) as resp:
+                    if resp.status_code in (401, 405) and attempt < CONFIG["retry_attempts"] - 1:
+                        if _recover_from_status(resp.status_code):
+                            body = _build_payload(prompt, model_id, think_mode, file_refs, extra_fields)
+                            url = _get_url()
+                            headers = _build_headers()
+                            continue
+                    if resp.status_code >= 400:
+                        try:
+                            resp.read()
+                            log(f"Gemini HTTP {resp.status_code} Error Details: {resp.text[:300]}")
+                        except Exception:
+                            pass
+                    resp.raise_for_status()
+                    last_text = ""
+                    for line in resp.iter_lines():
+                        if not line:
+                            continue
+                        _check_bard_error(line)
+                        texts, is_complete = _parse_wrb_line(line)
+                        for t in texts:
+                            if len(t) > len(last_text):
+                                last_text = t
+                        if last_text and is_complete:
+                            break
+                    return clean_text(last_text)
 
-            last_text = ""
-            while True:
-                line = resp.readline()
-                if not line:
-                    break
-                if isinstance(line, bytes):
-                    line = line.decode("utf-8", errors="replace")
-                elif not isinstance(line, str):
-                    break
-                if "BardErrorInfo" in line:
-                    bard_err = re.search(r'BardErrorInfo\s*\[(\d+)\]', line)
-                    if bard_err:
-                        resp.close()
-                        raise RuntimeError(f"Gemini upstream rejected request: BardErrorInfo [{bard_err.group(1)}]")
-                for t in _extract_texts_from_line(line):
-                    if len(t) > len(last_text):
-                        last_text = t
-                if last_text and _is_turn_complete(line):
-                    break
-            if not last_text and hasattr(resp, "read"):
-                try:
-                    raw = resp.read()
-                    if isinstance(raw, bytes):
-                        raw = raw.decode("utf-8", errors="replace")
-                    if isinstance(raw, str) and raw:
-                        last_text = extract_response_text(raw)
-                except Exception:
-                    pass
-            resp.close()
-            return clean_text(last_text)
+            req = urllib.request.Request(url, data=body.encode(), headers=headers, method="POST")
+            resp = urlopen_with_proxy(req, timeout=CONFIG["request_timeout_sec"])
+            try:
+                last_text = ""
+                while True:
+                    line = resp.readline()
+                    if not line:
+                        break
+                    if isinstance(line, bytes):
+                        line = line.decode("utf-8", errors="replace")
+                    elif not isinstance(line, str):
+                        break
+                    _check_bard_error(line)
+                    texts, is_complete = _parse_wrb_line(line)
+                    for t in texts:
+                        if len(t) > len(last_text):
+                            last_text = t
+                    if last_text and is_complete:
+                        break
+                if not last_text and hasattr(resp, "read"):
+                    try:
+                        raw = resp.read()
+                        if isinstance(raw, bytes):
+                            raw = raw.decode("utf-8", errors="replace")
+                        if isinstance(raw, str) and raw:
+                            last_text = extract_response_text(raw)
+                    except Exception:
+                        pass
+                return clean_text(last_text)
+            finally:
+                resp.close()
         except urllib.error.HTTPError as e:
             last_err = e
             try:
@@ -767,37 +940,40 @@ def generate(prompt: str, model_id: int, think_mode: int, file_refs: list = None
                 log(f"Gemini HTTP {e.code} Error Details: {err_detail}")
             except Exception:
                 pass
-            if e.code == 401 and attempt < CONFIG["retry_attempts"] - 1:
-                log("Received 401 Unauthorized from Gemini. Auto-rotating cookies and refreshing tokens...")
-                rotated = rotate_1psidts(force=True)
-                refreshed = refresh_gemini_tokens(force=True)
-                if rotated or refreshed:
-                    body = _build_payload(prompt, model_id, think_mode, file_refs, extra_fields).encode()
+            finally:
+                e.close()
+            if e.code in (401, 405) and attempt < CONFIG["retry_attempts"] - 1:
+                if _recover_from_status(e.code):
+                    body = _build_payload(prompt, model_id, think_mode, file_refs, extra_fields)
                     url = _get_url()
                     headers = _build_headers()
                     continue
             if attempt < CONFIG["retry_attempts"] - 1:
-                log(f"Retry {attempt+1}/{CONFIG['retry_attempts']}: {e}")
+                log(f"Retry {attempt + 1}/{CONFIG['retry_attempts']}: {e}")
                 time.sleep(CONFIG["retry_delay_sec"])
         except Exception as e:
             last_err = e
             if attempt < CONFIG["retry_attempts"] - 1:
-                log(f"Retry {attempt+1}/{CONFIG['retry_attempts']}: {e}")
+                log(f"Retry {attempt + 1}/{CONFIG['retry_attempts']}: {e}")
                 time.sleep(CONFIG["retry_delay_sec"])
     raise last_err
 
 
-def generate_stream(prompt: str, model_id: int, think_mode: int, file_refs: list = None, extra_fields: dict = None):
+def generate_stream(
+    prompt: str,
+    model_id: int,
+    think_mode: int,
+    file_refs: list = None,
+    extra_fields: dict = None,
+):
     """Streaming generation via httpx with retry on connection failure."""
-    load_cookie()  # Refresh tokens and bl FIRST
-    if not CONFIG.get("xsrf_token"):
-        refresh_gemini_tokens()
     if not HAS_HTTPX:
         text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
         if text:
             yield text
         return
 
+    _ensure_tokens()
     body = _build_payload(prompt, model_id, think_mode, file_refs, extra_fields)
     url = _get_url()
     headers = _build_headers()
@@ -805,14 +981,12 @@ def generate_stream(prompt: str, model_id: int, think_mode: int, file_refs: list
 
     last_err = None
     emitted_raw_text = ""
+    emitted_clean_text = ""
     for attempt in range(CONFIG["retry_attempts"]):
         try:
             with client.stream("POST", url, content=body, headers=headers) as resp:
-                if resp.status_code == 401 and attempt < CONFIG["retry_attempts"] - 1:
-                    log("Received 401 Unauthorized on stream. Auto-rotating cookies and refreshing tokens...")
-                    rotated = rotate_1psidts(force=True)
-                    refreshed = refresh_gemini_tokens(force=True)
-                    if rotated or refreshed:
+                if resp.status_code in (401, 405) and attempt < CONFIG["retry_attempts"] - 1:
+                    if _recover_from_status(resp.status_code, stream=True):
                         body = _build_payload(prompt, model_id, think_mode, file_refs, extra_fields)
                         url = _get_url()
                         headers = _build_headers()
@@ -820,31 +994,43 @@ def generate_stream(prompt: str, model_id: int, think_mode: int, file_refs: list
                 resp.raise_for_status()
                 buf = ""
                 for chunk in resp.iter_text():
+                    prev_tail = buf[-32:] if buf else ""
                     buf += chunk
-                    if "BardErrorInfo" in buf:
-                        bard_err = re.search(r'BardErrorInfo\s*\[(\d+)\]', buf)
-                        if bard_err:
-                            raise RuntimeError(
-                                f"Gemini upstream rejected request: BardErrorInfo [{bard_err.group(1)}]"
-                            )
+                    _check_bard_error(prev_tail + chunk)
                     while "\n" in buf:
                         line, buf = buf.split("\n", 1)
-                        for t in _extract_texts_from_line(line):
+                        texts, is_complete = _parse_wrb_line(line)
+                        for t in texts:
                             if t == emitted_raw_text or emitted_raw_text.startswith(t):
                                 continue
                             if not t.startswith(emitted_raw_text):
                                 raise RuntimeError("Gemini stream content changed during retry")
-                            delta = clean_text(t[len(emitted_raw_text):], strip=False)
                             emitted_raw_text = t
-                            if delta:
-                                yield delta
-                        if emitted_raw_text and _is_turn_complete(line):
+                            clean_t = clean_text(_strip_incomplete_tail(t), strip=False)
+                            if len(clean_t) > len(emitted_clean_text) and clean_t.startswith(emitted_clean_text):
+                                delta = clean_t[len(emitted_clean_text):]
+                                emitted_clean_text = clean_t
+                                if delta:
+                                    yield delta
+                        if emitted_raw_text and is_complete:
+                            final_clean = clean_text(emitted_raw_text, strip=False)
+                            if len(final_clean) > len(emitted_clean_text) and final_clean.startswith(emitted_clean_text):
+                                tail = final_clean[len(emitted_clean_text):]
+                                emitted_clean_text = final_clean
+                                if tail:
+                                    yield tail
                             resp.close()
                             return
+                if emitted_raw_text:
+                    final_clean = clean_text(emitted_raw_text, strip=False)
+                    if len(final_clean) > len(emitted_clean_text) and final_clean.startswith(emitted_clean_text):
+                        tail = final_clean[len(emitted_clean_text):]
+                        if tail:
+                            yield tail
             return
         except Exception as e:
             last_err = e
             if attempt < CONFIG["retry_attempts"] - 1:
-                log(f"Stream retry {attempt+1}/{CONFIG['retry_attempts']}: {e}")
+                log(f"Stream retry {attempt + 1}/{CONFIG['retry_attempts']}: {e}")
                 time.sleep(CONFIG["retry_delay_sec"])
     raise last_err

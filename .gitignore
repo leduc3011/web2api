@@ -1,5 +1,6 @@
 __pycache__/
 *.pyc
+*.tmp.*
 config.json
 cookie.txt
 cookie.json
@@ -7,3 +8,4 @@ cookie.json
 .idea
 .DS_Store
 gemini-auth.json
+cloudflared.exe

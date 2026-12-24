@@ -1,20 +1,15 @@
 """Model definitions and mapping from Gemini frontend JS source."""
 
-# MODE_CATEGORY enum from 028-6eb337387583.js:
-#   1=FAST, 2=THINKING, 3=PRO, 4=AUTO, 5=FAST_DYNAMIC_THINKING, 6=FLASH_LITE
+# MODE_CATEGORY enum (h3b) from Gemini Web JS:
+#   0=UNSPECIFIED, 1=FAST, 2=THINKING, 3=PRO, 4=AUTO,
+#   5=FAST_DYNAMIC_THINKING, 6=FLASH_LITE, 7=FLASH_PLUS, 8=ULTRA
+
+DEFAULT_MODEL = "gemini-flash"
 
 MODELS = {
-    "gemini-3.7-flash": {
+    "gemini-flash": {
         "mode": 1, "think": 4,
-        "desc": "Latest all-around model (Gemini 3.7 Flash)",
-    },
-    "gemini-3.6-flash": {
-        "mode": 1, "think": 4,
-        "desc": "All-around model (Gemini 3.6 Flash)",
-    },
-    "gemini-3.5-flash": {
-        "mode": 1, "think": 4,
-        "desc": "Alias for gemini-3.6-flash",
+        "desc": "Fast all-around model (MODE_CATEGORY_FAST)",
     },
     "gemini-3.5-flash-thinking": {
         "mode": 2, "think": 0,
@@ -40,10 +35,18 @@ MODELS = {
         "mode": 6, "think": 4,
         "desc": "Lightweight fast model",
     },
+    "gemini-flash-plus": {
+        "mode": 7, "think": 4,
+        "desc": "Flash Plus model (MODE_CATEGORY_FLASH_PLUS; may require paid account)",
+    },
+    "gemini-ultra": {
+        "mode": 8, "think": 4,
+        "desc": "Ultra model (MODE_CATEGORY_ULTRA; requires paid account for real routing)",
+    },
 }
 
 
-def resolve_model(model_name: str, default: str = "gemini-3.6-flash"):
+def resolve_model(model_name: str, default: str = DEFAULT_MODEL):
     """Resolve model name to (name, mode_id, think_mode, error, extra_fields).
 
     Unknown model names fall back to default rather than erroring,
@@ -59,9 +62,10 @@ def resolve_model(model_name: str, default: str = "gemini-3.6-flash"):
     cfg = MODELS.get(model_name)
     if not cfg:
         from .gemini import log
-        log(f"Unknown model '{model_name}', falling back to '{default}'")
-        model_name = default
-        cfg = MODELS[default]
+        fallback = default if default in MODELS else DEFAULT_MODEL
+        log(f"Unknown model '{model_name}', falling back to '{fallback}'")
+        model_name = fallback
+        cfg = MODELS[fallback]
     mode_id = cfg["mode"]
     think_mode = think_override if think_override is not None else cfg["think"]
     extra = cfg.get("extra")

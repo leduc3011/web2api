@@ -11,7 +11,7 @@ DEFAULT_CONFIG = {
     "gemini_bl": "boq_assistant-bard-web-server_20260716.08_p0",
     "auth_user": None,
     "xsrf_token": None,
-    "default_model": "gemini-3.6-flash",
+    "default_model": "gemini-flash",
     "log_requests": True,
     "cookie_file": None,
     "cookie_rotate_interval_sec": 3600,
@@ -27,7 +27,7 @@ def load_config(path: str = None):
     """Load config from JSON file and sync cookie file if present."""
     if path and os.path.exists(path):
         config_dir = os.path.dirname(os.path.abspath(path))
-        with open(path) as f:
+        with open(path, "r", encoding="utf-8") as f:
             CONFIG.update(json.load(f))
         if CONFIG.get("cookie_file") and not os.path.isabs(CONFIG["cookie_file"]):
             CONFIG["cookie_file"] = os.path.join(config_dir, CONFIG["cookie_file"])

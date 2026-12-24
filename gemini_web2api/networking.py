@@ -24,18 +24,18 @@ def apply_ipv4_preference() -> None:
 
     def _ipv4_first_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
         if family == 0 or family == socket.AF_UNSPEC:
-            v4 = []
             try:
                 v4 = _orig_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
+                if v4:
+                    return v4
             except (socket.gaierror, OSError):
                 pass
-            v6 = []
             try:
                 v6 = _orig_getaddrinfo(host, port, socket.AF_INET6, type, proto, flags)
+                if v6:
+                    return v6
             except (socket.gaierror, OSError):
                 pass
-            if v4 or v6:
-                return v4 + v6
         return _orig_getaddrinfo(host, port, family, type, proto, flags)
 
     socket.getaddrinfo = _ipv4_first_getaddrinfo

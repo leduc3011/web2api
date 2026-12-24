@@ -3,7 +3,13 @@
 .venv
 __pycache__
 *.pyc
+*.tmp.*
+*.bat
 config.json
 cookie.txt
 cookie.json
+gemini-auth.json
+cloudflared.exe
+tests
+cloudflare
 .env
