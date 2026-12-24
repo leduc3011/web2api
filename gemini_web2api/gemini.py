@@ -33,6 +33,12 @@ COOKIE_3PSIDRTS = "__Secure-3PSIDRTS"
 
 ENDPOINT_ROTATE_COOKIES = "https://accounts.google.com/RotateCookies"
 ROTATE_COOKIES_DATA = '[000,"-0000000000000000000"]'
+THROTTLE_ERROR_CODES = {"1095"}
+_BARD_ERROR_RE = re.compile(r'BardErrorInfo["\'\s,:]*\[(\d+)\]')
+
+
+class GeminiThrottleError(RuntimeError):
+    """Raised when Gemini upstream throttles the request (e.g. BardErrorInfo [1095])."""
 
 _ssl_ctx = None
 _cookie_cache = {"str": "", "sapisid": None, "mtime": 0, "base_1psid": None, "base_3psid": None, "last_rotated": 0.0}
@@ -106,14 +112,13 @@ def parse_set_cookie_headers(set_cookie_headers: list) -> dict:
 
 
 def sanitize_cookie(cookie_str: str) -> str:
-    """Filter out origin-bound cookies from non-Gemini domains (e.g. Chrome Web Store LSID/OSID)
-    that cause Google to reject StreamGenerate requests with 401 Unauthorized."""
+    """Filter out accounts.google.com-only LSID cookies while preserving Gemini session cookies."""
     pairs = [p.strip() for p in cookie_str.split(";") if "=" in p]
     filtered = []
     for pair in pairs:
         name, val = pair.split("=", 1)
         name_clean = name.strip()
-        if name_clean in ("LSID", "__Host-1PLSID", "__Host-3PLSID", "OSID", "__Secure-OSID"):
+        if name_clean in ("LSID", "__Host-1PLSID", "__Host-3PLSID"):
             continue
         filtered.append(f"{name_clean}={val.strip()}")
     return "; ".join(filtered)
@@ -430,6 +435,10 @@ def refresh_gemini_tokens(force: bool = False) -> bool:
             resp = opener.open(req, timeout=15)
         else:
             resp = urllib.request.urlopen(req, context=ctx, timeout=15)
+        final_url = resp.geturl() if hasattr(resp, "geturl") else url
+        if "accounts.google.com" in final_url:
+            log("Auto-refresh skipped: Gemini redirected to Google sign-in (cookies incomplete or expired).")
+            return False
         raw_content = resp.read()
         if resp.headers.get("Content-Encoding") == "gzip":
             try:
@@ -471,7 +480,8 @@ def refresh_gemini_tokens(force: bool = False) -> bool:
             else:
                 log(f"Ignoring non-Gemini BL candidate from page: {bl_cand}")
         if updated:
-            log(f"Auto-refreshed tokens from Gemini Web: XSRF={CONFIG.get('xsrf_token', '')[:15]}..., BL={CONFIG.get('gemini_bl')}")
+            xsrf_preview = (CONFIG.get("xsrf_token") or "")[:15] or "none"
+            log(f"Auto-refreshed tokens from Gemini Web: XSRF={xsrf_preview}..., BL={CONFIG.get('gemini_bl')}")
             cookie_file = CONFIG.get("cookie_file")
             if cookie_file and os.path.exists(cookie_file):
                 try:
@@ -693,11 +703,34 @@ def _is_turn_complete(line: str) -> bool:
     return False
 
 
+def _raise_if_bard_error(text: str) -> None:
+    """Raise GeminiThrottleError or RuntimeError if text contains a BardErrorInfo code."""
+    if not text or "BardErrorInfo" not in text:
+        return
+    bard_err = _BARD_ERROR_RE.search(text)
+    if not bard_err:
+        return
+    code = bard_err.group(1)
+    msg = f"Gemini upstream rejected request: BardErrorInfo [{code}]"
+    if code in THROTTLE_ERROR_CODES:
+        raise GeminiThrottleError(msg)
+    raise RuntimeError(msg)
+
+
+def _retry_delay_for(exc: Exception, attempt: int) -> float:
+    """Compute retry delay, using exponential backoff when throttled."""
+    base = float(CONFIG.get("retry_delay_sec", 2))
+    is_throttle = isinstance(exc, GeminiThrottleError) or (
+        isinstance(exc, urllib.error.HTTPError) and exc.code == 429
+    ) or (HAS_HTTPX and isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429)
+    if is_throttle:
+        return min(60.0, max(base, 5.0) * (2 ** attempt))
+    return base
+
+
 def extract_response_text(raw: str) -> str:
     """Parse full response to get final text."""
-    bard_err = re.search(r'BardErrorInfo\s*\[(\d+)\]', raw)
-    if bard_err:
-        raise RuntimeError(f"Gemini upstream rejected request: BardErrorInfo [{bard_err.group(1)}]")
+    _raise_if_bard_error(raw)
     last_text = ""
     for line in raw.split("\n"):
         for t in _extract_texts_from_line(line):
@@ -739,11 +772,9 @@ def generate(prompt: str, model_id: int, think_mode: int, file_refs: list = None
                     line = line.decode("utf-8", errors="replace")
                 elif not isinstance(line, str):
                     break
-                if "BardErrorInfo" in line:
-                    bard_err = re.search(r'BardErrorInfo\s*\[(\d+)\]', line)
-                    if bard_err:
-                        resp.close()
-                        raise RuntimeError(f"Gemini upstream rejected request: BardErrorInfo [{bard_err.group(1)}]")
+                if "BardErrorInfo" in line and _BARD_ERROR_RE.search(line):
+                    resp.close()
+                    _raise_if_bard_error(line)
                 for t in _extract_texts_from_line(line):
                     if len(t) > len(last_text):
                         last_text = t
@@ -756,6 +787,9 @@ def generate(prompt: str, model_id: int, think_mode: int, file_refs: list = None
                         raw = raw.decode("utf-8", errors="replace")
                     if isinstance(raw, str) and raw:
                         last_text = extract_response_text(raw)
+                except RuntimeError:
+                    resp.close()
+                    raise
                 except Exception:
                     pass
             resp.close()
@@ -777,13 +811,15 @@ def generate(prompt: str, model_id: int, think_mode: int, file_refs: list = None
                     headers = _build_headers()
                     continue
             if attempt < CONFIG["retry_attempts"] - 1:
-                log(f"Retry {attempt+1}/{CONFIG['retry_attempts']}: {e}")
-                time.sleep(CONFIG["retry_delay_sec"])
+                delay = _retry_delay_for(e, attempt)
+                log(f"Retry {attempt+1}/{CONFIG['retry_attempts']} in {delay:.1f}s: {e}")
+                time.sleep(delay)
         except Exception as e:
             last_err = e
             if attempt < CONFIG["retry_attempts"] - 1:
-                log(f"Retry {attempt+1}/{CONFIG['retry_attempts']}: {e}")
-                time.sleep(CONFIG["retry_delay_sec"])
+                delay = _retry_delay_for(e, attempt)
+                log(f"Retry {attempt+1}/{CONFIG['retry_attempts']} in {delay:.1f}s: {e}")
+                time.sleep(delay)
     raise last_err
 
 
@@ -822,11 +858,7 @@ def generate_stream(prompt: str, model_id: int, think_mode: int, file_refs: list
                 for chunk in resp.iter_text():
                     buf += chunk
                     if "BardErrorInfo" in buf:
-                        bard_err = re.search(r'BardErrorInfo\s*\[(\d+)\]', buf)
-                        if bard_err:
-                            raise RuntimeError(
-                                f"Gemini upstream rejected request: BardErrorInfo [{bard_err.group(1)}]"
-                            )
+                        _raise_if_bard_error(buf)
                     while "\n" in buf:
                         line, buf = buf.split("\n", 1)
                         for t in _extract_texts_from_line(line):
@@ -845,6 +877,7 @@ def generate_stream(prompt: str, model_id: int, think_mode: int, file_refs: list
         except Exception as e:
             last_err = e
             if attempt < CONFIG["retry_attempts"] - 1:
-                log(f"Stream retry {attempt+1}/{CONFIG['retry_attempts']}: {e}")
-                time.sleep(CONFIG["retry_delay_sec"])
+                delay = _retry_delay_for(e, attempt)
+                log(f"Stream retry {attempt+1}/{CONFIG['retry_attempts']} in {delay:.1f}s: {e}")
+                time.sleep(delay)
     raise last_err

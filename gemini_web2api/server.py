@@ -8,10 +8,22 @@ from socketserver import ThreadingMixIn
 
 from .config import CONFIG
 from .models import MODELS, resolve_model
-from .gemini import generate, generate_stream, load_cookie, log, start_cookie_rotator, stop_cookie_rotator
+from .gemini import (
+    GeminiThrottleError,
+    generate,
+    generate_stream,
+    load_cookie,
+    log,
+    start_cookie_rotator,
+    stop_cookie_rotator,
+)
 from .tools import messages_to_prompt, parse_tool_calls, google_contents_to_prompt, parse_google_function_calls
 from .multimodal import detect_image_mime, fetch_image_bytes, upload_image, upload_images, optimize_image_for_upload
 from . import __version__
+
+
+def _upstream_error_status(exc: Exception) -> int:
+    return 429 if isinstance(exc, GeminiThrottleError) else 502
 
 
 def _usage(prompt: str, text: str, as_io: bool = False) -> dict:
@@ -257,7 +269,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
         try:
             text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
         except Exception as e:
-            self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+            self.send_json({"error": {"message": f"upstream error: {e}"}}, _upstream_error_status(e))
             return
 
         tool_calls = None
@@ -349,7 +361,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
             file_refs = _upload_images(images)
             text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
         except Exception as e:
-            self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+            self.send_json({"error": {"message": f"upstream error: {e}"}}, _upstream_error_status(e))
             return
 
         tool_calls = None
@@ -566,7 +578,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
         try:
             text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
         except Exception as e:
-            self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+            self.send_json({"error": {"message": f"upstream error: {e}"}}, _upstream_error_status(e))
             return
 
         if not text:

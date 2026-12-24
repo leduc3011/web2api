@@ -11,7 +11,9 @@
   ],
   "host_permissions": [
     "https://google.com/*",
-    "https://*.google.com/*"
+    "https://*.google.com/*",
+    "http://google.com/*",
+    "http://*.google.com/*"
   ],
   "action": {
     "default_title": "Gemini Cookie Sync",

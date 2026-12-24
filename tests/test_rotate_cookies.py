@@ -526,5 +526,91 @@ class StandaloneFacadeTests(unittest.TestCase):
         self.assertTrue(callable(standalone.upload_images))
 
 
+class RefreshGeminiTokensTests(unittest.TestCase):
+    def setUp(self):
+        self.orig_config = dict(CONFIG)
+        self.orig_cache = dict(gemini_web2api.gemini._cookie_cache)
+        gemini_web2api.gemini._cookie_cache.update({"str": "__Secure-1PSID=psid; OSID=gemini_osid", "sapisid": "sap", "mtime": 0})
+        CONFIG["cookie_file"] = None
+        CONFIG["xsrf_token"] = None
+        CONFIG["gemini_bl"] = "old_bl"
+        CONFIG["log_requests"] = False
+
+    def tearDown(self):
+        CONFIG.clear()
+        CONFIG.update(self.orig_config)
+        gemini_web2api.gemini._cookie_cache.clear()
+        gemini_web2api.gemini._cookie_cache.update(self.orig_cache)
+
+    def test_sanitize_cookie_preserves_osid_and_strips_lsid(self):
+        cleaned = gemini_web2api.gemini.sanitize_cookie(
+            "SID=1; LSID=2; __Host-1PLSID=3; __Host-3PLSID=4; OSID=5; __Secure-OSID=6"
+        )
+        self.assertEqual(cleaned, "SID=1; OSID=5; __Secure-OSID=6")
+
+    @mock.patch("urllib.request.urlopen")
+    def test_refresh_skips_accounts_login_redirect(self, mock_urlopen):
+        resp = mock.MagicMock()
+        resp.geturl.return_value = "https://accounts.google.com/v3/signin/identifier"
+        resp.headers = {}
+        resp.read.return_value = b'{"SNlM0e":"login_xsrf","cfb2h":"boq_identityfrontendauthuiserver_2026"}'
+        mock_urlopen.return_value = resp
+
+        ok = gemini_web2api.refresh_gemini_tokens(force=True)
+        self.assertFalse(ok)
+        self.assertIsNone(CONFIG["xsrf_token"])
+        self.assertEqual(CONFIG["gemini_bl"], "old_bl")
+
+    @mock.patch("urllib.request.urlopen")
+    def test_refresh_handles_missing_xsrf_without_none_subscript_error(self, mock_urlopen):
+        resp = mock.MagicMock()
+        resp.geturl.return_value = "https://gemini.google.com/app"
+        resp.headers = {}
+        resp.read.return_value = b'{"cfb2h":"boq_gemini-web-uiserver_20261216.07_p0"}'
+        mock_urlopen.return_value = resp
+
+        ok = gemini_web2api.refresh_gemini_tokens(force=True)
+        self.assertTrue(ok)
+        self.assertIsNone(CONFIG["xsrf_token"])
+        self.assertEqual(CONFIG["gemini_bl"], "boq_gemini-web-uiserver_20261216.07_p0")
+
+
+class BardErrorThrottleTests(unittest.TestCase):
+    def setUp(self):
+        self.orig_config = dict(CONFIG)
+        CONFIG["xsrf_token"] = "xsrf_tok"
+        CONFIG["retry_attempts"] = 2
+        CONFIG["retry_delay_sec"] = 2
+        CONFIG["log_requests"] = False
+
+    def tearDown(self):
+        CONFIG.clear()
+        CONFIG.update(self.orig_config)
+
+    def test_extract_response_text_detects_quoted_bard_error_1095(self):
+        raw = ')]}\'\n\n121\n[["wrb.fr",null,null,null,null,[8,null,[["type.googleapis.com/assistant.boq.bard.application.BardErrorInfo",[1095]]]]]]'
+        with self.assertRaises(gemini_web2api.GeminiThrottleError) as ctx:
+            gemini_web2api.gemini.extract_response_text(raw)
+        self.assertIn("1095", str(ctx.exception))
+
+    @mock.patch("time.sleep")
+    @mock.patch("urllib.request.urlopen")
+    def test_generate_retries_with_backoff_on_throttle_1095(self, mock_urlopen, mock_sleep):
+        err_line = b'[["wrb.fr",null,null,null,null,[8,null,[["type.googleapis.com/assistant.boq.bard.application.BardErrorInfo",[1095]]]]]]\n'
+        resp1 = mock.MagicMock()
+        resp1.readline.side_effect = [err_line, b""]
+
+        inner = [None, None, None, None, [[None, ["Recovered after throttle"]]]] + [None] * 50
+        ok_line = (json.dumps([["wrb.fr", None, json.dumps(inner)]]) + "\n").encode("utf-8")
+        resp2 = mock.MagicMock()
+        resp2.readline.side_effect = [ok_line, b""]
+
+        mock_urlopen.side_effect = [resp1, resp2]
+
+        out = generate("Hello", 1, 4)
+        self.assertEqual(out, "Recovered after throttle")
+        mock_sleep.assert_called_once_with(5.0)
+
+
 if __name__ == "__main__":
     unittest.main()
